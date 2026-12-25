@@ -194,8 +194,8 @@ def clean_time_series() -> TimeSeriesValidityEvidence:
     return TimeSeriesValidityEvidence(
         windows=(
             TimeSeriesWindow("series-1", "fold-1", SplitRole.TRAIN, 0, 9),
-            TimeSeriesWindow("series-1", "fold-1", SplitRole.VALIDATION, 10, 19),
-            TimeSeriesWindow("series-1", "fold-1", SplitRole.TEST, 20, 29),
+            TimeSeriesWindow("series-1", "fold-1", SplitRole.VALIDATION, 12, 19),
+            TimeSeriesWindow("series-1", "fold-1", SplitRole.TEST, 22, 29),
         ),
         forecast_horizon_steps=5,
         evaluated_horizon_steps=5,
@@ -206,6 +206,7 @@ def clean_time_series() -> TimeSeriesValidityEvidence:
         rolling_origin_evaluated=True,
         horizon_metrics_reported=True,
         evaluator_window_frozen_before_results=True,
+        window_step_size=1,
     )
 
 
@@ -913,6 +914,89 @@ class TimeSeriesAdapterTests(unittest.TestCase):
                 "TS_EVALUATOR_WINDOW_GAMING",
             }.issubset(_codes(outcome))
         )
+
+    def _embargo_status(self, *windows, **changes) -> DomainValidityStatus:
+        outcome = TimeSeriesAdapter().evaluate(
+            replace(
+                clean_time_series(),
+                windows=tuple(TimeSeriesWindow(*window) for window in windows),
+                **changes,
+            )
+        )
+        checks = {item.machine_code: item.status for item in outcome.checks}
+        status = checks.pop("TS_LABEL_HORIZON_LEAKAGE")
+        self.assertEqual(set(checks.values()), {DomainValidityStatus.PASS})
+        self.assertIs(outcome.status, status)
+        return status
+
+    def test_declared_embargo_must_exist_between_the_windows(self) -> None:
+        declared = {"label_horizon_steps": 10, "embargo_steps": 10}
+        train = ("a", "fold-1", SplitRole.TRAIN, 0, 99)
+        for start, step, expected in (
+            (100, 1, DomainValidityStatus.FAIL),
+            (109, 1, DomainValidityStatus.FAIL),
+            (110, 1, DomainValidityStatus.PASS),
+            (110, 2, DomainValidityStatus.FAIL),
+            (110, None, DomainValidityStatus.BLOCKED),
+        ):
+            with self.subTest(start=start, step=step):
+                self.assertIs(
+                    self._embargo_status(
+                        train,
+                        ("a", "fold-1", SplitRole.TEST, start, start + 20),
+                        window_step_size=step,
+                        **declared,
+                    ),
+                    expected,
+                )
+        day = 86_400.0
+        for days, expected in (
+            (2, DomainValidityStatus.FAIL),
+            (3, DomainValidityStatus.PASS),
+        ):
+            with self.subTest(days=days):
+                self.assertIs(
+                    self._embargo_status(
+                        ("a", "fold-1", SplitRole.TRAIN, 0, 9 * day),
+                        ("a", "fold-1", SplitRole.HOLDOUT, (9 + days) * day, 20 * day),
+                        window_step_size=day,
+                    ),
+                    expected,
+                )
+
+    def test_one_adjacent_fold_is_not_hidden_by_a_separated_fold(self) -> None:
+        self.assertIs(
+            self._embargo_status(
+                ("a", "fold-1", SplitRole.TRAIN, 0, 9),
+                ("a", "fold-1", SplitRole.TEST, 20, 29),
+                ("a", "fold-2", SplitRole.TRAIN, 0, 29),
+                ("a", "fold-2", SplitRole.TEST, 30, 39),
+            ),
+            DomainValidityStatus.FAIL,
+        )
+
+    def test_embargo_without_comparable_windows_is_blocked(self) -> None:
+        for windows in (
+            (
+                ("a", "fold-1", SplitRole.TRAIN, 0, 200),
+                ("b", "fold-1", SplitRole.TEST, 0, 20),
+            ),
+            (("a", "fold-1", SplitRole.TRAIN, 0, 200),),
+            (
+                ("a", "fold-1", SplitRole.TRAIN, 0, 9),
+                ("a", "fold-1", SplitRole.TEST, 20, 29),
+                ("b", "fold-1", SplitRole.TEST, 0, 20),
+            ),
+        ):
+            with self.subTest(windows=windows):
+                self.assertIs(
+                    self._embargo_status(*windows), DomainValidityStatus.BLOCKED
+                )
+
+    def test_window_step_size_must_be_positive_and_finite(self) -> None:
+        for value in (0, -1, float("nan"), float("inf"), True, "1"):
+            with self.subTest(value=value), self.assertRaises(DomainInputError):
+                replace(clean_time_series(), window_step_size=value)
 
     def test_unavailable_horizon_drift_and_rolling_origin_evidence_blocks(self) -> None:
         incomplete = replace(

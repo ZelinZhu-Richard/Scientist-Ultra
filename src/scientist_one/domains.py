@@ -2099,9 +2099,15 @@ class TimeSeriesValidityEvidence:
     rolling_origin_evaluated: bool | None
     horizon_metrics_reported: bool | None
     evaluator_window_frozen_before_results: bool | None
+    # Length of one step in the unit of the window bounds, such as 86400 for
+    # daily steps with bounds in seconds.
+    window_step_size: float | None = None
 
     def __post_init__(self) -> None:
         _validate_records(self.windows, TimeSeriesWindow, "time-series windows")
+        _validate_finite(self.window_step_size, "window step size")
+        if self.window_step_size is not None and self.window_step_size <= 0:
+            raise DomainInputError("window step size must be positive")
         if not self.windows:
             raise DomainInputError("time-series evidence must contain windows")
         for name in (
@@ -2128,7 +2134,7 @@ class TimeSeriesValidityEvidence:
 @dataclass(frozen=True, slots=True)
 class TimeSeriesAdapter:
     domain: ClassVar[DomainKind] = DomainKind.TIME_SERIES
-    version: ClassVar[str] = "1.0"
+    version: ClassVar[str] = "1.1"
 
     def evaluate(self, evidence: object) -> DomainValidityOutcome:
         if not isinstance(evidence, TimeSeriesValidityEvidence):
@@ -2151,6 +2157,8 @@ class TimeSeriesAdapter:
                 window
             )
         ordering_violation = False
+        split_gaps: list[float] = []
+        unpaired_evaluation = False
         for values in by_fold_series.values():
             training = [value.end for value in values if value.split is SplitRole.TRAIN]
             evaluation = [
@@ -2158,9 +2166,15 @@ class TimeSeriesAdapter:
                 for value in values
                 if value.split in {SplitRole.VALIDATION, SplitRole.TEST, SplitRole.HOLDOUT}
             ]
-            if training and evaluation and max(training) >= min(evaluation):
+            if not evaluation:
+                continue
+            if not training:
+                unpaired_evaluation = True
+                continue
+            gap = min(evaluation) - max(training)
+            split_gaps.append(gap)
+            if gap <= 0:
                 ordering_violation = True
-                break
         checks.append(
             _check(
                 "TS_TEMPORAL_SPLIT_OVERLAP",
@@ -2220,17 +2234,35 @@ class TimeSeriesAdapter:
                 or evidence.embargo_steps < evidence.label_horizon_steps
             )
         )
+        step_size = evidence.window_step_size
+        # Window bounds are inclusive, so a k-step embargo needs a start-to-end
+        # distance of more than k steps. The margin rounds against a pass.
+        embargo_not_applied = (
+            not embargo_missing
+            and step_size is not None
+            and any(
+                gap / step_size <= evidence.embargo_steps + 1e-9
+                for gap in split_gaps
+            )
+        )
+        embargo_unverifiable = (
+            step_size is None or unpaired_evaluation or not split_gaps
+        )
         checks.append(
             _check(
                 "TS_LABEL_HORIZON_LEAKAGE",
                 DomainValidityStatus.BLOCKED
                 if embargo_missing
                 else DomainValidityStatus.FAIL
-                if embargo_invalid
+                if embargo_invalid or embargo_not_applied
+                else DomainValidityStatus.BLOCKED
+                if embargo_unverifiable
                 else DomainValidityStatus.PASS,
-                "Split embargo must cover the label horizon.",
+                "Split embargo must cover the label horizon and be present between "
+                "the training and evaluation windows of each fold and series.",
                 "protocol.label_horizon",
                 "dataset.split_embargo",
+                "dataset.window_step_size",
             )
         )
         cutoff_status = (
