@@ -11,6 +11,7 @@ class PackagingSourceBoundaryTests(unittest.TestCase):
     def test_fixed_git_tools_and_pmc_route_are_source_only_references(self):
         for reference in (
             b"/usr/bin/git",
+            b"/usr/bin/xcode-select",
             b"/Library/Developer/CommandLineTools/usr/bin/git",
             b"/api/oai/v1/mh/",
         ):
@@ -23,6 +24,7 @@ class PackagingSourceBoundaryTests(unittest.TestCase):
     def test_approved_reference_is_not_a_directory_or_suffix_allowance(self):
         for reference in (
             b"/usr/bin/git-secret",
+            b"/usr/bin/xcode-select/private-data",
             b"/usr/bin/git/private-data",
             b"/Library/Developer/CommandLineTools/usr/bin/git/credentials",
             b"/api/oai/v1/mh/private-data",
