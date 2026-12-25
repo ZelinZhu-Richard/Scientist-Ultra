@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields, is_dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
+from fractions import Fraction
 import hashlib
 import hmac
 import math
@@ -2131,6 +2132,41 @@ class TimeSeriesValidityEvidence:
             _validate_bool_or_none(getattr(self, name), name)
 
 
+def _rounding_unit(value: float) -> Fraction:
+    """Return the float spacing at ``value``; integers are exact."""
+
+    return Fraction(0) if isinstance(value, int) else Fraction(math.ulp(value))
+
+
+def _embargo_applied(
+    train_end: float,
+    evaluation_start: float,
+    *,
+    step_size: float,
+    embargo_steps: int,
+) -> bool | None:
+    """Return whether the bounds are provably more than the embargo apart.
+
+    Bounds are inclusive, so a k-step embargo needs a start-to-end distance of
+    more than k steps.  The distance is exact.  Two float spacings per bound
+    and one per step cover the rounding in the bounds and the step, always
+    against a pass.  ``None`` means that this rounding is too coarse for the
+    step size to decide.
+    """
+
+    step = Fraction(step_size)
+    surplus = Fraction(evaluation_start) - Fraction(train_end) - embargo_steps * step
+    minimum = step / 10**9
+    rounding = 2 * (
+        _rounding_unit(train_end) + _rounding_unit(evaluation_start)
+    ) + abs(embargo_steps) * _rounding_unit(step_size)
+    if surplus > minimum + rounding:
+        return True
+    if surplus > minimum and 2 * rounding >= step:
+        return None
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class TimeSeriesAdapter:
     domain: ClassVar[DomainKind] = DomainKind.TIME_SERIES
@@ -2157,7 +2193,7 @@ class TimeSeriesAdapter:
                 window
             )
         ordering_violation = False
-        split_gaps: list[float] = []
+        split_bounds: list[tuple[float, float]] = []
         unpaired_evaluation = False
         for values in by_fold_series.values():
             training = [value.end for value in values if value.split is SplitRole.TRAIN]
@@ -2171,9 +2207,9 @@ class TimeSeriesAdapter:
             if not training:
                 unpaired_evaluation = True
                 continue
-            gap = min(evaluation) - max(training)
-            split_gaps.append(gap)
-            if gap <= 0:
+            train_end, evaluation_start = max(training), min(evaluation)
+            split_bounds.append((train_end, evaluation_start))
+            if evaluation_start <= train_end:
                 ordering_violation = True
         checks.append(
             _check(
@@ -2235,18 +2271,23 @@ class TimeSeriesAdapter:
             )
         )
         step_size = evidence.window_step_size
-        # Window bounds are inclusive, so a k-step embargo needs a start-to-end
-        # distance of more than k steps. The margin rounds against a pass.
-        embargo_not_applied = (
-            not embargo_missing
-            and step_size is not None
-            and any(
-                gap / step_size <= evidence.embargo_steps + 1e-9
-                for gap in split_gaps
+        applied: tuple[bool | None, ...] = ()
+        if not embargo_missing and step_size is not None:
+            applied = tuple(
+                _embargo_applied(
+                    train_end,
+                    evaluation_start,
+                    step_size=step_size,
+                    embargo_steps=evidence.embargo_steps,
+                )
+                for train_end, evaluation_start in split_bounds
             )
-        )
+        embargo_not_applied = False in applied
         embargo_unverifiable = (
-            step_size is None or unpaired_evaluation or not split_gaps
+            step_size is None
+            or unpaired_evaluation
+            or not split_bounds
+            or None in applied
         )
         checks.append(
             _check(

@@ -964,6 +964,64 @@ class TimeSeriesAdapterTests(unittest.TestCase):
                     expected,
                 )
 
+    def _fine_step_statuses(self, base, step, distance, bound) -> set:
+        declared = {"label_horizon_steps": 5, "embargo_steps": 5}
+        return {
+            self._embargo_status(
+                ("a", "fold-1", SplitRole.TRAIN, base, bound(offset)),
+                (
+                    "a",
+                    "fold-1",
+                    SplitRole.TEST,
+                    bound(offset + distance),
+                    bound(offset + distance + 20),
+                ),
+                window_step_size=step,
+                **declared,
+            )
+            for offset in range(1, 301)
+        }
+
+    def test_fine_steps_on_large_bounds_never_pass_one_step_short(self) -> None:
+        second, day = 1_700_000_000, 60_000
+        for name, base, step, bound in (
+            ("ms, divided", second, 0.001, lambda n: (second * 1000 + n) / 1000),
+            ("ms, added", second, 0.001, lambda n: second + n * 0.001),
+            ("minute, divided", day, 1 / 1440, lambda n: (day * 1440 + n) / 1440),
+            ("minute, added", day, 1 / 1440, lambda n: day + n * (1 / 1440)),
+            ("minute, multiplied", day, 1 / 1440, lambda n: (day * 1440 + n) * (1 / 1440)),
+        ):
+            for distance, expected in (
+                (4, DomainValidityStatus.FAIL),
+                (5, DomainValidityStatus.FAIL),
+                (6, DomainValidityStatus.PASS),
+            ):
+                with self.subTest(name=name, distance=distance):
+                    self.assertEqual(
+                        self._fine_step_statuses(base, step, distance, bound),
+                        {expected},
+                    )
+
+    def test_steps_finer_than_the_bounds_can_express_never_pass_short(self) -> None:
+        base = 1_700_000_000
+        statuses = self._fine_step_statuses(
+            base, 1e-6, 5, lambda n: (base * 10**6 + n) / 10**6
+        )
+        self.assertNotIn(DomainValidityStatus.PASS, statuses)
+        self.assertIn(DomainValidityStatus.BLOCKED, statuses)
+
+    def test_large_integer_bounds_are_compared_exactly(self) -> None:
+        base = 1_700_000_000 * 10**9
+        for distance, expected in (
+            (5, DomainValidityStatus.FAIL),
+            (6, DomainValidityStatus.PASS),
+        ):
+            with self.subTest(distance=distance):
+                self.assertEqual(
+                    self._fine_step_statuses(base, 1, distance, lambda n: base + n),
+                    {expected},
+                )
+
     def test_one_adjacent_fold_is_not_hidden_by_a_separated_fold(self) -> None:
         self.assertIs(
             self._embargo_status(
