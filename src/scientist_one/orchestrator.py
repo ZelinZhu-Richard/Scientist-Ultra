@@ -6640,25 +6640,39 @@ class ScientistOneOrchestrator:
         except Exception:
             return False
 
-    def _settle_interrupted_writes(self, manifest: Mapping[str, Any]) -> None:
+    def _settle_interrupted_writes(self, manifest: Mapping[str, Any]) -> bool:
         """Let the recovery owner set torn writes aside before classification.
 
         A torn final append never committed, and a torn publication never
         became an artifact.  Until they are quarantined, the step that they
-        interrupted cannot be recognized.  Any other corruption is refused by
-        that owner and stays visible to the ordinary checks.
+        interrupted cannot be recognized.  Return whether the step may be
+        classified: a refusal of that owner is final for this command, even if
+        a second look at the same files would find nothing wrong.
         """
 
         if manifest.get("current_state") in {"CANDIDATE", *TERMINAL_STATES}:
-            return
+            return True
         torn = self._interrupted_append(manifest)
         if not torn:
             try:
                 torn = not self._registry(str(manifest["run_id"])).verify_all().valid
             except ScientistOneError:
-                return
-        if torn:
-            self._recovery_report(manifest)
+                return False
+        if not torn:
+            return True
+        report = self._recovery_report(manifest)
+        if any(
+            str(reason).startswith("REGISTRY_RECOVERY_FAILED")
+            for reason in report.reasons
+        ):
+            # Moving entries may have repaired what the next check would see.
+            # Refuse here, without recording a stop for what can be a passing
+            # I/O error; lost ledger-bound evidence stays refused every time.
+            raise OrchestrationError(
+                "interrupted registry recovery failed: "
+                + "; ".join(str(reason) for reason in report.reasons)
+            )
+        return report.action.value != "STOP_SECURITY"
 
     def _classify_interrupted_transition(
         self, manifest: Mapping[str, Any]
@@ -10230,9 +10244,12 @@ class ScientistOneOrchestrator:
                     )
                 return self._vnext_fixture_status(run_id, operation)
             manifest = self.load_manifest(run_id)
-            if self._external_checkpoint_conflict_report(manifest) is None:
-                self._settle_interrupted_writes(manifest)
-            interrupted = self._interrupted_transition(manifest)
+            interrupted = (
+                self._interrupted_transition(manifest)
+                if self._external_checkpoint_conflict_report(manifest) is None
+                and self._settle_interrupted_writes(manifest)
+                else None
+            )
             if interrupted is not None:
                 return self._interrupted_transition_status(manifest, interrupted)
             self._assert_no_newer_external_checkpoint(manifest)
@@ -13135,8 +13152,11 @@ class ScientistOneOrchestrator:
         conflict = self._external_checkpoint_conflict_report(manifest)
         if conflict is not None:
             return self._external_checkpoint_refusal_status(manifest, conflict)
-        self._settle_interrupted_writes(manifest)
-        interrupted = self._interrupted_transition(manifest)
+        interrupted = (
+            self._interrupted_transition(manifest)
+            if self._settle_interrupted_writes(manifest)
+            else None
+        )
         if interrupted is not None and interrupted["events"]:
             try:
                 self._recheck_committed_stage(manifest, interrupted)

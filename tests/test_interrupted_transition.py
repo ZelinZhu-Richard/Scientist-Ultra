@@ -23,7 +23,11 @@ sys._scientist_one_test_runner = True  # type: ignore[attr-defined]
 
 from scientist_one import orchestrator as kernel
 from scientist_one.artifacts import ArtifactRegistry
-from scientist_one.errors import ArtifactCollisionError, ScientistOneError
+from scientist_one.errors import (
+    ArtifactCollisionError,
+    ArtifactError,
+    ScientistOneError,
+)
 from scientist_one.ledger import EventLedger
 from scientist_one.orchestrator import ScientistOneOrchestrator
 from scientist_one.recovery import RecoveryManager
@@ -887,6 +891,46 @@ class InterruptedTransitionTests(SyntheticRunTests):
             self.assertEqual(result["status"], "PAUSE")
         self.assertEqual(self.manifest(run_id), before)
         self.interrupt(run_id, "IDEATE", "before event")
+
+    def test_failed_registry_recovery_refuses_the_whole_command(self) -> None:
+        run_id = self.orchestrator.start()["run_id"]
+        with self.torn_publication("CALIBRATE", 2), self.assertRaises(_Killed):
+            self.fresh("resume", run_id).resume(run_id)
+        before = self.manifest(run_id)
+        events = self.events(run_id)
+        real = ArtifactRegistry.quarantine_incomplete
+
+        def fail_after_moving(registry, **kwargs):
+            error = ArtifactError("registry namespace changed")
+            error.quarantined_paths = real(registry, **kwargs)
+            raise error
+
+        with mock.patch.object(
+            ArtifactRegistry, "quarantine_incomplete", fail_after_moving
+        ), self.assertRaisesRegex(kernel.OrchestrationError, "recovery failed"):
+            self.fresh("resume", run_id).resume(run_id)
+        self.assertEqual(self.manifest(run_id), before)
+        self.assertEqual(self.events(run_id), events)
+
+    def test_refused_recovery_is_never_classified_as_interrupted(self) -> None:
+        run_id = self.orchestrator.start()["run_id"]
+        self.advance_to(run_id, "CHARTER")
+        self.interrupt(run_id, "CHARTER", "before event")
+        registry, record = self.frozen_record(run_id, "bootstrap_receipt")
+        (self.root / record.metadata_path).unlink()
+        self.assert_security_stop_or_refusal(run_id)
+        self.assertFalse((self.root / record.metadata_path).exists())
+        self.assertEqual(self.recoveries(run_id), [])
+
+    def assert_security_stop_or_refusal(self, run_id: str) -> None:
+        self.assertNotEqual(
+            self.status_name(run_id), "INTERRUPTED_TRANSITION_PENDING"
+        )
+        try:
+            result = self.fresh("resume", run_id).resume(run_id)
+        except ScientistOneError:
+            return  # a corrupt registry cannot publish even its stop report
+        self.assertEqual(result["status"], "STOP_SECURITY")
 
 
 if __name__ == "__main__":
