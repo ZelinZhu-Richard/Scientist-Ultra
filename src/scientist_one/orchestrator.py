@@ -98,6 +98,7 @@ from .reproduction import (
 )
 from .readiness import evaluate_readiness, register_frozen_readiness_rubric
 from .resources import (
+    ResourceAction,
     ResourceConfig,
     ResourceController,
     ResourceLimitError,
@@ -154,6 +155,16 @@ RESOURCE_RUNTIME_WALL_BUDGET_OBSERVATION_SCHEMA = (
 )
 RESOURCE_RUNTIME_ADMISSION_REFUSAL = "resource_runtime_admission_refusal"
 RESOURCE_RUNTIME_PILOT_FAILURE = "resource_runtime_pilot_failure"
+# Conditions that end on their own.  Crash, stall, growth, configuration and
+# hard-budget reasons are deliberately absent: they keep their terminal stop.
+_TRANSIENT_PAUSE_REASONS = frozenset({
+    "DISK_STATUS_UNAVAILABLE",
+    "MEMORY_STATUS_UNAVAILABLE",
+    "MEMORY_HARD_LIMIT_REACHED",
+    "MEMORY_SOFT_LIMIT_REACHED",
+    "SEVERE_MEMORY_PRESSURE",
+    "SEVERE_THERMAL_PRESSURE",
+})
 _PILOT_FAILURE_SCHEMA = "pilot-call-failure/v1"
 _PILOT_FAILURE_REASON = "owned pilot callable raised; retained outputs are incomplete"
 _PILOT_FAILURE_FIELDS = {
@@ -258,6 +269,14 @@ class OrchestrationError(RuntimeError):
 
 class _ResourceAdmissionBlocked(OrchestrationError):
     """A complete sticky operational refusal, never scientific authority."""
+
+
+class _PreflightPaused(OrchestrationError):
+    """A temporary host condition refused new work before any run evidence."""
+
+    def __init__(self, resource_decision: Mapping[str, Any]) -> None:
+        super().__init__("preflight resource controller paused new work")
+        self.resource_decision = dict(resource_decision)
 
 
 @dataclass(frozen=True, slots=True)
@@ -9837,6 +9856,14 @@ class ScientistOneOrchestrator:
                 evidence={"configuration_binding": "FAIL"},
             )
             return
+        decision = payload["resource_decision"]
+        reasons = set(decision["reasons"])
+        if (
+            payload["status"] == decision["action"] == ResourceAction.PAUSE.value
+            and reasons
+            and reasons <= _TRANSIENT_PAUSE_REASONS
+        ):
+            raise _PreflightPaused(decision)
         self._artifact(
             manifest,
             "preflight_report",
@@ -11920,6 +11947,14 @@ class ScientistOneOrchestrator:
                 handler(self, manifest)
             except _ResourceAdmissionBlocked:
                 return self.status(run_id)
+            except _PreflightPaused as paused:
+                # Nothing was recorded for this stage, so the last committed
+                # checkpoint remains the exact place to resume from.
+                return {
+                    **self.status(run_id),
+                    "status": "PAUSE",
+                    "resource_decision": paused.resource_decision,
+                }
         if manifest.get("pending_terminal") is not None:
             self._transition_terminal(manifest)
             return self.status(run_id)
@@ -12297,7 +12332,7 @@ class ScientistOneOrchestrator:
             return self.status(run_id)
         while manifest.get("terminal_state") is None:
             result = self.advance_once(run_id)
-            if result.get("status") == "RESOURCE_ADMISSION_BLOCKED":
+            if result.get("status") in {"RESOURCE_ADMISSION_BLOCKED", "PAUSE"}:
                 return result
             manifest = self.load_manifest(run_id)
         return self.status(run_id)
