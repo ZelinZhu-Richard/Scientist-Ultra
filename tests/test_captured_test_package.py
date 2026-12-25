@@ -2,7 +2,9 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import tempfile
+import textwrap
 import unittest
 
 from tests import test_isolated_launchers as fixtures
@@ -139,6 +141,178 @@ class CapturedPackageTests(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("captured-test loader was replaced", completed.stderr)
         self.assertFalse((root / "reports/test_results.json").exists())
+
+    def add_module(self, root, name, source):
+        (root / "tests" / (name + ".py")).write_text(
+            textwrap.dedent(source), encoding="utf-8")
+
+    def run_failing_suite(self, root):
+        completed = fixtures._run_launcher(root, "test-suite", timeout=60)
+        self.assertEqual(completed.returncode, 1, completed.stderr or completed.stdout)
+        report = json.loads((root / "reports/test_results.json").read_text())
+        self.assertFalse(report["successful"])
+        modules = {row["module_name"]: row
+                   for row in report["worker_isolation"]["modules"]}
+        return completed, report, modules
+
+    def test_class_setup_error_fails_its_module_and_later_modules_still_run(self):
+        root = self.project('''
+            import unittest
+            class ProbeTests(unittest.TestCase):
+                def test_value(self): pass
+        ''')
+        self.add_module(root, "test_a_broken", '''
+            from pathlib import Path
+            import unittest
+            class BrokenTests(unittest.TestCase):
+                @classmethod
+                def setUpClass(cls):
+                    Path("reports/absent-private-capture.json").read_bytes()
+                def test_first(self): pass
+                def test_second(self): pass
+            class HealthyTests(unittest.TestCase):
+                def test_third(self): pass
+        ''')
+        completed, report, modules = self.run_failing_suite(root)
+        self.assertEqual(set(modules), {"tests.test_a_broken", "tests.test_probe"})
+        broken = modules["tests.test_a_broken"]
+        self.assertFalse(broken["successful"])
+        self.assertEqual((broken["tests_run"], broken["errors"]), (1, 1))
+        prefix = "tests.test_a_broken.BrokenTests."
+        self.assertEqual(broken["not_run_test_ids"],
+                         [prefix + "test_first", prefix + "test_second"])
+        self.assertTrue(modules["tests.test_probe"]["successful"])
+        self.assertEqual(modules["tests.test_probe"]["not_run_test_ids"], [])
+        self.assertEqual((report["tests_run"], report["errors"], report["not_run"]), (2, 1, 2))
+        self.assertEqual(report["fixture_failed_modules"], ["tests.test_a_broken"])
+        detail, = report["error_details"]
+        self.assertIn("setUpClass", detail["test"])
+        self.assertIn("absent-private-capture.json", detail["traceback"])
+        self.assertIn("test_first ... not run", completed.stdout)
+        self.assertIn("fixture_failed_modules=tests.test_a_broken", completed.stdout)
+
+    def test_module_level_fixture_errors_are_reported_and_never_pass(self):
+        body = '''
+            import unittest
+            class ProbeTests(unittest.TestCase):
+                def test_value(self): pass
+        '''
+        root = self.project(body)
+        ordinary = textwrap.dedent(body)
+        for name, source in (
+            ("test_a_import", "raise RuntimeError('broken import')\n" + ordinary),
+            ("test_b_setup", ordinary + "def setUpModule(): raise RuntimeError('broken setup')\n"),
+            ("test_c_teardown", ordinary + "def tearDownModule(): raise RuntimeError('broken teardown')\n"),
+            ("test_d_missing", "import scientist_one.absent\n" + ordinary),
+        ):
+            self.add_module(root, name, source)
+        _completed, report, modules = self.run_failing_suite(root)
+        self.assertEqual(len(modules), 5)
+        for name, not_run in (("test_a_import", 1), ("test_b_setup", 1),
+                              ("test_c_teardown", 0), ("test_d_missing", 1)):
+            with self.subTest(module=name):
+                row = modules["tests." + name]
+                self.assertFalse(row["successful"])
+                self.assertEqual(row["errors"], 1)
+                self.assertEqual(len(row["not_run_test_ids"]), not_run)
+                self.assertEqual(row["tests_run"], 1 - not_run)
+        self.assertTrue(modules["tests.test_probe"]["successful"])
+        self.assertEqual(report["not_run"], 3)
+        details = "".join(item["traceback"] for item in report["error_details"])
+        for expected in ("broken import", "broken setup", "broken teardown",
+                         "module was not captured: scientist_one.absent"):
+            self.assertIn(expected, details)
+
+    def test_setup_skip_is_an_explicit_skip_with_its_reason(self):
+        root = self.project('''
+            import unittest
+            class ProbeTests(unittest.TestCase):
+                @classmethod
+                def setUpClass(cls):
+                    raise unittest.SkipTest("private capture reports/example.json is absent")
+                def test_first(self): pass
+                def test_second(self): pass
+            class RunningTests(unittest.TestCase):
+                def test_third(self): pass
+        ''')
+        completed = fixtures._run_launcher(root, "test-suite", timeout=30)
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        report = json.loads((root / "reports/test_results.json").read_text())
+        self.assertEqual((report["tests_run"], report["skipped"], report["not_run"]), (3, 2, 0))
+        self.assertEqual(
+            report["output"].count("skipped 'private capture reports/example.json is absent'"), 2)
+
+    def test_marking_setup_failed_without_a_fixture_error_is_refused(self):
+        root = self.project('''
+            import unittest
+            class AlphaTests(unittest.TestCase):
+                @classmethod
+                def setUpClass(cls):
+                    raise unittest.SkipTest("legitimate skip of this class only")
+                def test_value(self): pass
+            class ProbeTests(unittest.TestCase):
+                def test_a_hides_the_rest(self):
+                    type(self)._classSetupFailed = True
+                def test_b_would_fail(self): self.fail("hidden")
+        ''')
+        completed = fixtures._run_launcher(root, "test-suite", timeout=30)
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("omitted tests without a fixture failure", completed.stderr)
+        self.assertFalse((root / "reports/test_results.json").exists())
+
+    def test_fresh_clone_without_reports_directory_publishes_both_reports(self):
+        root = self.project('''
+            import unittest
+            class ProbeTests(unittest.TestCase):
+                def test_value(self): pass
+        ''')
+        for command, name in (("test-suite", "test_results.json"),
+                              ("audit-project", "final_audit.json")):
+            with self.subTest(command=command):
+                shutil.rmtree(root / "reports")
+                completed = fixtures._run_launcher(root, command, timeout=60)
+                self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+                self.assertEqual([path.name for path in (root / "reports").iterdir()], [name])
+
+    def test_unusable_report_destination_is_refused_before_any_work(self):
+        root = self.project('''
+            from pathlib import Path
+            import unittest
+            Path("module-was-executed").touch()
+            class ProbeTests(unittest.TestCase):
+                def test_value(self): pass
+        ''')
+        audit = root / "src/scientist_one/audit.py"
+        audit.write_text(
+            audit.read_text(encoding="utf-8")
+            + "\n_real_audit_project = audit_project\n"
+              "def audit_project(root):\n"
+              "    Path('audit-was-executed').touch()\n"
+              "    return _real_audit_project(root)\n",
+            encoding="utf-8")
+        reports, elsewhere = root / "reports", root.parent / "elsewhere"
+        elsewhere.mkdir()
+        reports.rmdir()
+        for command, target, marker in (
+            ("test-suite", "test_results.json", "module-was-executed"),
+            ("audit-project", "final_audit.json", "audit-was-executed"),
+        ):
+            for label, arrange, restore, message in (
+                ("symlink", lambda: reports.symlink_to(elsewhere), reports.unlink,
+                 "unavailable or unsafe"),
+                ("file", reports.touch, reports.unlink, "unavailable or unsafe"),
+                ("target directory", lambda: (reports / target).mkdir(parents=True),
+                 lambda: shutil.rmtree(reports), "target is not a regular file"),
+            ):
+                with self.subTest(command=command, label=label):
+                    arrange()
+                    completed = fixtures._run_launcher(root, command, timeout=30)
+                    restore()
+                    self.assertEqual(completed.returncode, 1)
+                    self.assertIn(message, completed.stderr)
+                    self.assertNotIn("Traceback", completed.stderr)
+                    self.assertFalse((root / marker).exists())
+        self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_unknown_support_file_is_not_captured(self):
         root = self.project('''

@@ -50,6 +50,8 @@ _MAX_TEST_WORKER_OUTPUT_BYTES = 32 * 1024 * 1024
 _TEST_WORKER_MODE = "__captured-test-module__"
 _TEST_WORKER_PROTOCOL = "SCIENTIST_ONE_CAPTURED_TEST_MODULE_V1="
 _TEST_WORKER_FAILED = 32
+_TEST_MODULE_SCHEMA = "captured-test-module/v1"
+_TEST_FIXTURE_FAILURE_SCHEMA = "captured-test-module-fixture-failure/v1"
 _NOFOLLOW = os.O_NOFOLLOW
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | _NOFOLLOW
@@ -592,6 +594,10 @@ class _CapturedSourceLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         return record.is_package
 
 
+class _UncapturedTestModuleError(ImportError):
+    """The captured-test loader refused a module outside the captured set."""
+
+
 class _CapturedTestLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     """Execute only the already captured test bytes; never consult path finders."""
 
@@ -608,7 +614,9 @@ class _CapturedTestLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             return None
         record = self.tree.test_records.get(fullname)
         if record is None:
-            raise ImportError(f"uncaptured Scientist-One test module: {fullname}")
+            raise _UncapturedTestModuleError(
+                f"uncaptured Scientist-One test module: {fullname}"
+            )
         spec = importlib.machinery.ModuleSpec(
             fullname,
             self,
@@ -665,6 +673,14 @@ def _attest_loaded_modules(loader: _CapturedSourceLoader) -> None:
         or f"{_PACKAGE_NAME}.cli" not in loader.executed
     ):
         _fail("Scientist-One CLI was not fully loaded from captured source")
+
+
+class _CapturedTestImportError(Exception):
+    """A captured test module raised while its own body was executing."""
+
+    def __init__(self, module_name: str, executed: dict[str, str]) -> None:
+        super().__init__(module_name)
+        self.executed = executed
 
 
 def _load_captured_test_suite(
@@ -727,7 +743,15 @@ def _load_captured_test_suite(
             # Import through the captured finder, rather than creating the
             # selected module by hand.  This preserves ordinary package
             # semantics, including binding tests.test_name on its real parent.
-            module = importlib.import_module(name)
+            try:
+                module = importlib.import_module(name)
+            except _UncapturedTestModuleError:
+                # A loader refusal is not a test failure; it stops the run.
+                raise
+            except Exception as exc:
+                raise _CapturedTestImportError(
+                    name, dict(test_loader.executed)
+                ) from exc
             spec = getattr(module, "__spec__", None)
             if (
                 getattr(module, "__loader__", None) is not test_loader
@@ -948,6 +972,26 @@ class _StagedEvidence:
         self.descriptor = self.reports_fd = self.root_fd = -1
 
 
+def _prepare_evidence_destination(root: Path, target_name: str) -> None:
+    """Prove the report can be staged before any expensive evidence work."""
+
+    from scientist_one.errors import PathSecurityError
+    from scientist_one.security import secure_directory
+
+    try:
+        reports = secure_directory(root, "reports", create=True)
+        try:
+            existing = os.stat(reports / target_name, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(existing.st_mode):
+                _fail(f"evidence report target is not a regular file: {target_name}")
+        _StagedEvidence(root, target_name, b"").close()
+    except (OSError, PathSecurityError) as exc:
+        _fail(f"reports directory is unavailable or unsafe: {exc}")
+
+
 def _attestation_payload(
     attestation: tuple[str, tuple[tuple[object, ...], ...]],
 ) -> dict[str, object]:
@@ -1080,6 +1124,7 @@ def _run_test_module(
     handle_module_fixture = unittest.TestSuite._handleModuleFixture
     handle_class_setup = unittest.TestSuite._handleClassSetUp
     handle_module_teardown = unittest.TestSuite._handleModuleTearDown
+    fixture_error_type = unittest.suite._ErrorHolder
     attest_dispatch = _attest_evidence_dispatch
     attestation_payload = _attestation_payload
     protocol = _TEST_WORKER_PROTOCOL.encode("ascii")
@@ -1094,6 +1139,9 @@ def _run_test_module(
     outcomes: dict[int, tuple[str, str]] = {}
     outcome_integrity_errors: list[str] = []
     infrastructure_errors: list[str] = []
+    # Class- and module-level fixture outcomes, which belong to no single test.
+    fixture_outcomes: list[tuple[str, str, str]] = []
+    not_run: set[int] = set()
     case_ids: dict[int, str] = {}
     test_loader: _CapturedTestLoader | None = None
 
@@ -1114,7 +1162,14 @@ def _run_test_module(
     ) -> None:
         key = builtin_id(test)
         test_id = case_ids.get(key)
-        detail = error_text(error)
+        detail = (
+            repr(str(error[1])[:1024])
+            if status == "skipped" and error is not None
+            else error_text(error)
+        )
+        if type(test) is fixture_error_type and status in {"error", "skipped"}:
+            fixture_outcomes.append((status, str(test), detail))
+            return
         if test_id is None:
             infrastructure_errors.append(
                 f"{status}: {test!s}: {detail}"
@@ -1177,11 +1232,111 @@ def _run_test_module(
                 merge_subtest=True,
             )
 
+    def encode_report(
+        status_by_id: dict[str, tuple[str, str]],
+        not_run_ids: list[str],
+        fixture_errors: list[tuple[str, str]],
+        elapsed: float,
+        executed: dict[str, str],
+    ) -> tuple[bool, bytes]:
+        """Build the one worker report line; a fixture error is never a pass."""
+
+        def count(expected: str) -> int:
+            return sum(
+                status == expected for status, _detail in status_by_id.values()
+            )
+
+        counts = {
+            "tests_run": len(status_by_id),
+            "failures": count("failure"),
+            "errors": count("error") + len(fixture_errors),
+            "skipped": count("skipped"),
+            "expected_failures": count("expected_failure"),
+            "unexpected_successes": count("unexpected_success"),
+        }
+        successful = not any(
+            counts[name]
+            for name in ("failures", "errors", "unexpected_successes")
+        )
+        output = "".join(
+            f"{test_id} ... {status.replace('_', ' ')}"
+            + (f" {detail}" if status == "skipped" else "")
+            + "\n"
+            for test_id, (status, detail) in status_by_id.items()
+        )
+        output += "".join(f"{name} ... error\n" for name, _detail in fixture_errors)
+        output += "".join(f"{test_id} ... not run\n" for test_id in not_run_ids)
+        payload: dict[str, object] = {
+            "schema_version": _TEST_MODULE_SCHEMA,
+            "module_name": module_name,
+            "module_sha256": record.sha256,
+            "test_ids": list(expected_ids),
+            **counts,
+            "successful": successful,
+            "failure_details": [
+                {"test": test_id, "traceback": detail}
+                for test_id, (status, detail) in status_by_id.items()
+                if status == "failure"
+            ],
+            "error_details": [
+                {"test": test_id, "traceback": detail}
+                for test_id, detail in (
+                    *(
+                        (test_id, detail)
+                        for test_id, (status, detail) in status_by_id.items()
+                        if status == "error"
+                    ),
+                    *fixture_errors,
+                )
+            ],
+            "output": output,
+            "elapsed_seconds": round(elapsed, 6),
+            "loaded_test_modules": [
+                {"module_name": name, "sha256": digest}
+                for name, digest in sorted(executed.items())
+            ],
+            "project_source_attestation": attestation_payload(
+                tree.attestation()
+            ),
+            "test_source_attestation": attestation_payload(
+                tree.test_attestation()
+            ),
+        }
+        if fixture_errors:
+            payload["schema_version"] = _TEST_FIXTURE_FAILURE_SCHEMA
+            payload["not_run_test_ids"] = not_run_ids
+        return successful, protocol + canonical_json_bytes(payload) + b"\n"
+
+    def write_report(protocol_bytes: bytes) -> None:
+        written = 0
+        while written < len(protocol_bytes):
+            size = write_fd(protocol_fd, protocol_bytes[written:])
+            if size <= 0:
+                _fail("captured test worker protocol write was short")
+            written += size
+
     sys._scientist_one_test_runner = True
     try:
         monotonic_start = monotonic()
         result = ObservedResult()
-        suite, test_loader = _load_captured_test_suite(tree, (module_name,))
+        try:
+            suite, test_loader = _load_captured_test_suite(tree, (module_name,))
+        except _CapturedTestImportError as import_error:
+            cause = import_error.__cause__
+            detail = error_text((type(cause), cause, cause.__traceback__))
+            # The loader already withdrew its finder, so attest the project
+            # sources without test authority before reporting this failure.
+            sys.__dict__.pop("_scientist_one_test_runner", None)
+            _successful, protocol_bytes = encode_report(
+                {},
+                list(expected_ids),
+                [(f"import ({module_name})", detail)],
+                monotonic() - monotonic_start,
+                import_error.executed,
+            )
+            attest_dispatch(tree, source_loader)
+            write_report(protocol_bytes)
+            return worker_failed
         observed_ids = _suite_test_ids(suite)
         if observed_ids != expected_ids:
             _fail(
@@ -1203,18 +1358,38 @@ def _run_test_module(
             require_complete_tests=False,
         )
         result._testRunEntered = True
+        # The class (or None for the whole module) whose setup asked to skip.
+        setup_skip: tuple[type | None, str] | None = None
         try:
             for test in cases:
                 if result.shouldStop:
                     break
                 tear_down_previous_class(suite, test, result)
+                before_setup = len(fixture_outcomes)
                 handle_module_fixture(suite, test, result)
                 handle_class_setup(suite, test, result)
                 result._previousTestClass = test.__class__
+                module_failed = getattr(result, "_moduleSetUpFailed", False)
                 if (
                     getattr(test.__class__, "_classSetupFailed", False)
-                    or getattr(result, "_moduleSetUpFailed", False)
+                    or module_failed
                 ):
+                    key = builtin_id(test)
+                    raised = fixture_outcomes[before_setup:]
+                    if raised and all(item[0] == "skipped" for item in raised):
+                        # An explicit setup skip is each test's own outcome.
+                        setup_skip = (
+                            None if module_failed else test.__class__,
+                            raised[0][2],
+                        )
+                        del fixture_outcomes[before_setup:]
+                    if setup_skip is not None and (
+                        setup_skip[0] is None or setup_skip[0] is test.__class__
+                    ):
+                        started[key] = stopped[key] = 1
+                        outcomes[key] = ("skipped", setup_skip[1])
+                    else:
+                        not_run.add(key)
                     continue
                 test_case_run(test, result)
         finally:
@@ -1235,7 +1410,13 @@ def _run_test_module(
             )
         if outcome_integrity_errors:
             _fail(outcome_integrity_errors[0])
+        if not_run and not fixture_outcomes:
+            _fail("captured unittest omitted tests without a fixture failure")
         for key, test_id in case_ids.items():
+            if key in not_run:
+                if key in started or key in stopped or key in outcomes:
+                    _fail(f"captured unittest ran an omitted test: {test_id}")
+                continue
             if (
                 started.get(key) != 1
                 or stopped.get(key) != 1
@@ -1248,79 +1429,22 @@ def _run_test_module(
         status_by_id = {
             test_id: outcomes[key]
             for key, test_id in case_ids.items()
+            if key not in not_run
         }
-        counts = {
-            "tests_run": len(expected_ids),
-            "failures": sum(
-                status == "failure" for status, _detail in status_by_id.values()
-            ),
-            "errors": sum(
-                status == "error" for status, _detail in status_by_id.values()
-            ),
-            "skipped": sum(
-                status == "skipped" for status, _detail in status_by_id.values()
-            ),
-            "expected_failures": sum(
-                status == "expected_failure"
-                for status, _detail in status_by_id.values()
-            ),
-            "unexpected_successes": sum(
-                status == "unexpected_success"
-                for status, _detail in status_by_id.values()
-            ),
-        }
-        successful = not any(
-            counts[name]
-            for name in ("failures", "errors", "unexpected_successes")
+        successful, protocol_bytes = encode_report(
+            status_by_id,
+            [test_id for key, test_id in case_ids.items() if key in not_run],
+            [(name, detail) for _status, name, detail in fixture_outcomes],
+            elapsed,
+            test_loader.executed,
         )
-        output = "".join(
-            f"{test_id} ... {status.replace('_', ' ')}\n"
-            for test_id, (status, _detail) in status_by_id.items()
-        )
-        payload = {
-            "schema_version": "captured-test-module/v1",
-            "module_name": module_name,
-            "module_sha256": record.sha256,
-            "test_ids": list(expected_ids),
-            **counts,
-            "successful": successful,
-            "failure_details": [
-                {"test": test_id, "traceback": detail}
-                for test_id, (status, detail) in status_by_id.items()
-                if status == "failure"
-            ],
-            "error_details": [
-                {"test": test_id, "traceback": detail}
-                for test_id, (status, detail) in status_by_id.items()
-                if status == "error"
-            ],
-            "output": output,
-            "elapsed_seconds": round(elapsed, 6),
-            "loaded_test_modules": [
-                {"module_name": name, "sha256": digest}
-                for name, digest in sorted(test_loader.executed.items())
-            ],
-            "project_source_attestation": attestation_payload(
-                tree.attestation()
-            ),
-            "test_source_attestation": attestation_payload(
-                tree.test_attestation()
-            ),
-        }
-        encoded = canonical_json_bytes(payload)
         attest_dispatch(
             tree,
             source_loader,
             test_loader,
             require_complete_tests=False,
         )
-        protocol_bytes = protocol + encoded + b"\n"
-        written = 0
-        while written < len(protocol_bytes):
-            count = write_fd(protocol_fd, protocol_bytes[written:])
-            if count <= 0:
-                _fail("captured test worker protocol write was short")
-            written += count
+        write_report(protocol_bytes)
         return 0 if successful else worker_failed
     finally:
         if test_loader is not None and test_loader in sys.meta_path:
@@ -1344,6 +1468,14 @@ def _run_test_suite(
         _fail("Scientist-One test evidence mode lacks a captured test inventory")
     if "_scientist_one_test_runner" in sys.__dict__:
         _fail("Scientist-One test capability existed before evidence dispatch")
+    report = root / "reports" / "test_results.json"
+    _prepare_evidence_destination(root, report.name)
+    # Derive every static inventory now, so a malformed test source refuses the
+    # run at its start instead of after the modules which precede it.
+    expected_ids_by_module = {
+        module_name: _static_test_ids(tree.test_records[module_name])
+        for module_name in tree.test_module_names
+    }
     started = datetime.now(timezone.utc)
     monotonic_start = time.monotonic()
     project_attestation = _attestation_payload(tree.attestation())
@@ -1360,6 +1492,8 @@ def _run_test_suite(
         "expected_failures": 0,
         "unexpected_successes": 0,
     }
+    not_run_total = 0
+    fixture_failed_modules: list[str] = []
     successful = True
     expected_worker_keys = {
         "schema_version",
@@ -1383,7 +1517,7 @@ def _run_test_suite(
     }
     for module_name in tree.test_module_names:
         record = tree.test_records[module_name]
-        expected_ids = _static_test_ids(record)
+        expected_ids = expected_ids_by_module[module_name]
         completed = subprocess.run(
             [
                 sys.executable,
@@ -1422,8 +1556,29 @@ def _run_test_suite(
             )
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             _fail(f"captured test worker protocol is malformed: {exc}")
-        if not isinstance(worker, dict) or set(worker) != expected_worker_keys:
+        fixture_failed = (
+            isinstance(worker, dict)
+            and worker.get("schema_version") == _TEST_FIXTURE_FAILURE_SCHEMA
+        )
+        if not isinstance(worker, dict) or set(worker) != (
+            expected_worker_keys | {"not_run_test_ids"}
+            if fixture_failed
+            else expected_worker_keys
+        ):
             _fail("captured test worker result schema is invalid")
+        # Only a reported fixture failure can leave tests unrun, and such a
+        # module can never be successful.
+        not_run_ids = worker["not_run_test_ids"] if fixture_failed else []
+        if (
+            not isinstance(not_run_ids, list)
+            or not_run_ids
+            != [item for item in expected_ids if item in not_run_ids]
+            or (
+                fixture_failed
+                and (worker["successful"] is not False or not worker["errors"])
+            )
+        ):
+            _fail("captured test worker fixture-failure record is invalid")
         loaded = worker["loaded_test_modules"]
         if not isinstance(loaded, list) or not loaded:
             _fail("captured test worker loaded-module proof is invalid")
@@ -1443,7 +1598,12 @@ def _run_test_suite(
             loaded_map[item["module_name"]] = item["sha256"]
         numeric_fields = tuple(totals)
         if (
-            worker["schema_version"] != "captured-test-module/v1"
+            worker["schema_version"]
+            != (
+                _TEST_FIXTURE_FAILURE_SCHEMA
+                if fixture_failed
+                else _TEST_MODULE_SCHEMA
+            )
             or worker["module_name"] != module_name
             or worker["module_sha256"] != record.sha256
             or worker["test_ids"] != list(expected_ids)
@@ -1462,7 +1622,7 @@ def _run_test_suite(
                 or worker[field] < 0
                 for field in numeric_fields
             )
-            or worker["tests_run"] != len(expected_ids)
+            or worker["tests_run"] + len(not_run_ids) != len(expected_ids)
             or completed.returncode
             != (0 if worker["successful"] else _TEST_WORKER_FAILED)
         ):
@@ -1490,6 +1650,9 @@ def _run_test_suite(
             _fail("captured test worker success flag is inconsistent")
         for field in numeric_fields:
             totals[field] += worker[field]
+        not_run_total += len(not_run_ids)
+        if fixture_failed:
+            fixture_failed_modules.append(module_name)
         successful = successful and worker["successful"]
         for detail in worker["failure_details"]:
             failure_details.append(
@@ -1510,6 +1673,7 @@ def _run_test_suite(
                 "module_sha256": record.sha256,
                 "test_ids": list(expected_ids),
                 **{field: worker[field] for field in numeric_fields},
+                "not_run_test_ids": not_run_ids,
                 "successful": worker["successful"],
                 "elapsed_seconds": worker["elapsed_seconds"],
                 "loaded_test_modules": loaded,
@@ -1531,6 +1695,8 @@ def _run_test_suite(
         "python": platform.python_version(),
         "platform": platform.platform(),
         **totals,
+        "not_run": not_run_total,
+        "fixture_failed_modules": fixture_failed_modules,
         "successful": successful,
         "failure_details": failure_details,
         "error_details": error_details,
@@ -1544,7 +1710,6 @@ def _run_test_suite(
         "project_source_attestation": project_attestation,
         "test_source_attestation": test_attestation,
     }
-    report = root / "reports" / "test_results.json"
     staged = _StagedEvidence(
         root, report.name, canonical_json_bytes(payload) + b"\n"
     )
@@ -1554,6 +1719,8 @@ def _run_test_suite(
     finally:
         staged.close()
     print(output, end="")
+    if fixture_failed_modules:
+        print("fixture_failed_modules=" + ",".join(fixture_failed_modules))
     print(f"machine_report={report.relative_to(root)}")
     return 0 if successful else 1
 
@@ -1565,10 +1732,11 @@ def _run_project_audit(
 
     if not tree.test_module_names:
         _fail("Scientist-One audit evidence mode lacks a captured test inventory")
+    target = root / "reports" / "final_audit.json"
+    _prepare_evidence_destination(root, target.name)
     _attest_evidence_dispatch(tree, source_loader)
     audit = audit_project(root)
     _attest_evidence_dispatch(tree, source_loader)
-    target = root / "reports" / "final_audit.json"
     staged = _StagedEvidence(root, target.name, audit.as_json().encode("utf-8"))
     try:
         _attest_evidence_dispatch(tree, source_loader)
