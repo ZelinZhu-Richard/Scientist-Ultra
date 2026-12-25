@@ -48,6 +48,12 @@ _QUOTED_SECRET_KEY = (
     r"|client[_-]?secret|password|passwd|passphrase)"
     r"|secret|token)\\{0,4}[\"']"
 )
+# A complete JSON number that ends where a JSON value may end.  The integer part
+# is capped at 64-bit width, so a longer digit run still counts as a secret.
+_COMPLETE_JSON_NUMBER = (
+    r"-?(?:0|[1-9][0-9]{0,19})(?:\.[0-9]{1,64})?(?:[eE][+-]?[0-9]{1,4})?"
+    r"\s{0,64}(?:[,}\]]|\Z)"
+)
 SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
     "private_key": re.compile(
         r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----"
@@ -81,10 +87,12 @@ SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
     # A quoted value matches like above, except for the literal alphabet
     # placeholder used by rejection fixtures.  An unquoted value (YAML) must
     # contain a digit; otherwise a mapping to a code expression would match.
+    # A plain JSON number, such as a full-precision metric, is not a secret.
     "quoted_secret_assignment": re.compile(
         r"(?i)" + _QUOTED_SECRET_KEY + r"\s{0,64}[:=]\s{0,64}"
         r"(?:\\{0,4}[\"'](?!abcdefghijklmnop\\{0,4}[\"'])[A-Za-z0-9_./+=-]{16,}"
-        r"|(?=[A-Za-z_./+=-]{0,256}[0-9])[A-Za-z0-9_./+=-]{16,})"
+        r"|(?!" + _COMPLETE_JSON_NUMBER + r")"
+        r"(?=[A-Za-z_./+=-]{0,256}[0-9])[A-Za-z0-9_./+=-]{16,})"
     ),
 }
 

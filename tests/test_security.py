@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -400,11 +401,51 @@ class InputSecurityTests(ProjectTempCase):
             with self.subTest(text=text):
                 self.assertEqual(detect_secret_patterns(text), ())
 
+    def test_secret_scanner_ignores_plain_json_numbers_under_secret_keys(self) -> None:
+        for number in (
+            0.1234567890123456,
+            -0.1234567890123456,
+            1.234567890123456e-05,
+            1.234567890123456e300,
+            1234567890123456789,
+        ):
+            for key in ("token", "secret", "valid_token"):
+                for text in (
+                    json.dumps({key: number, "n": 1}),
+                    json.dumps({"n": 1, key: number}, indent=2),
+                    json.dumps([{key: number}]),
+                    f'"{key}": {number!r}',
+                ):
+                    with self.subTest(text=text):
+                        self.assertEqual(detect_secret_patterns(text), ())
+                        self.assertFalse(
+                            _contains_forbidden_boundary_text(text.encode())
+                        )
+
+    def test_secret_scanner_still_flags_values_that_only_resemble_numbers(self) -> None:
+        digits = "1234567890" * 4
+        for value in (
+            '"0.1234567890123456"',
+            '"' + digits[:20] + '"',
+            digits,
+            "0" + digits[:18],
+            digits[:16] + "abcdef",
+            digits[:16] + "!suffix",
+            digits[:16] + " suffix",
+            "0." + digits[:16] + "." + digits[:4],
+            "0." + digits[:16] + "e",
+            "+" + digits[:16],
+        ):
+            text = '{"token": ' + value + ', "n": 1}'
+            with self.subTest(text=text):
+                self.assertIn("quoted_secret_assignment", detect_secret_patterns(text))
+
     def test_secret_scanner_is_linear_on_one_long_hostile_line(self) -> None:
         # Unbounded backtracking on 2 MiB would take hours, not seconds.
         for seed in (
             '"', "\\", " ", "a", '"password" ', '"password": "aaaa', "authorization ",
             "sk-ant-a", "aws_secret_access_key ", "password" + " " * 4000,
+            '"token": 0.', '"token": 1', '"token": 0.' + "1" * 64 + " " * 63,
         ):
             line = (seed * (2 * 1024 * 1024 // len(seed) + 1))[: 2 * 1024 * 1024]
             with self.subTest(seed=seed[:20]):
