@@ -783,6 +783,12 @@ class IsolatedLauncherTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw_root:
             root = Path(raw_root) / "ScientistOne"
             _runtime_project(root)
+            # This checks isolated dispatch, not the host's free disk space.
+            limits_path = root / "configs" / "resource_limits.json"
+            limits = json.loads(limits_path.read_text(encoding="utf-8"))
+            limits["minimum_free_disk_bytes"] = 1
+            limits["minimum_free_disk_fraction"] = 0.000001
+            limits_path.write_text(json.dumps(limits), encoding="utf-8")
 
             result = _run_launcher(root, "preflight", timeout=30)
             self.assertIn(result.returncode, (0, 1), result.stderr or result.stdout)
