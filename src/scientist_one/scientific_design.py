@@ -28399,7 +28399,7 @@ def _derive_checked_superiority_promotion(
             "checked claim supplied an unrelated proxy inference receipt"
         )
 
-    _require_checked_obligations(
+    obligations_record = _require_checked_obligations(
         registry,
         receipt_sha256=scientific_obligations_sha256,
         contract=contract,
@@ -28577,7 +28577,7 @@ def _derive_checked_superiority_promotion(
     )
     validate_statistical_evidence(contract.statistical_plan, statistical_evidence)
 
-    _require_checked_evaluator_assessment(
+    evaluator_record, evaluator_assessment = _require_checked_evaluator_assessment(
         registry,
         evaluator_assessment_sha256=evaluator_assessment_sha256,
         contract=contract,
@@ -28589,9 +28589,67 @@ def _derive_checked_superiority_promotion(
         raise ScientificPromotionError(
             "aggregate scientific eligibility label must be boolean but is never authority"
         )
-    raise ScientificPromotionError(
-        "scientific promotion is unavailable: no supported backend-produced OS/network/ledger/protocol-separation attestation exists"
+    try:
+        registry.verify(evidence_eligibility_sha256, raise_on_error=True)
+        eligibility_record = registry.get_metadata(evidence_eligibility_sha256)
+    except (ArtifactError, ValidationError) as exc:
+        raise ScientificPromotionError(
+            "checked superiority eligibility artifact is absent or corrupt"
+        ) from exc
+    records = (
+        contract_record,
+        eligibility_record,
+        aggregate_record,
+        statistics_record,
+        evaluator_record,
+        obligations_record,
+        *(
+            (registry.get_metadata(proxy_inference_verification_sha256),)
+            if proxy_inference_verification_sha256 is not None
+            else ()
+        ),
+        *exclusion_records,
     )
+    # Eligibility stays an unverified label here. Both callers compare this
+    # expected receipt and then stop at the missing backend attestation.
+    expected = CheckedSuperiorityPromotion(
+        receipt_id=receipt_id,
+        contract_artifact_sha256=contract_record.sha256,
+        contract_sha256=contract.sha256,
+        evidence_eligibility_sha256=evidence_eligibility_sha256,
+        aggregate_result_sha256=aggregate_record.sha256,
+        statistical_analysis_sha256=statistics_record.sha256,
+        evaluator_assessment_sha256=evaluator_record.sha256,
+        scientific_obligations_sha256=obligations_record.sha256,
+        proxy_inference_verification_sha256=proxy_inference_verification_sha256,
+        baseline_exclusion_receipt_sha256s=exclusion_receipt_hashes,
+        contract_record_hash=str(contract_record.record_hash),
+        eligibility_record_hash=str(eligibility_record.record_hash),
+        aggregate_record_hash=str(aggregate_record.record_hash),
+        statistical_record_hash=str(statistics_record.record_hash),
+        evaluator_record_hash=str(evaluator_record.record_hash),
+        metric_id=metric.metric_id,
+        metric_unit=metric.unit,
+        claimed_scope=claimed_scope,
+        baseline_id=baseline.baseline_id,
+        candidate_value=candidate_value,
+        baseline_value=baseline_value,
+        improvement_effect=recomputed_effect,
+        confidence_low=recomputed_confidence[0],
+        confidence_high=recomputed_confidence[1],
+        adjusted_p_value=recomputed_p,
+        sample_size=len(differences),
+        evaluator_id=evaluator_assessment.evaluator_id,
+        evaluator_version=evaluator_assessment.evaluator_version,
+        scientific_evidence_eligible=True,
+    )
+    return expected, records
+
+
+def _require_checked_promotion_backend() -> None:
+    """Block every checked promotion until a backend attestation is supported."""
+
+    raise ScientificPromotionError(_CHECKED_BACKEND_UNAVAILABLE)
 
 
 def register_checked_superiority_promotion(
@@ -28625,6 +28683,7 @@ def register_checked_superiority_promotion(
         proxy_inference_verification_sha256=proxy_inference_verification_sha256,
         baseline_exclusion_receipt_sha256s=baseline_exclusion_receipt_sha256s,
     )
+    _require_checked_promotion_backend()
     persisted = registry.put_json(
         receipt.to_dict(),
         logical_type=CHECKED_SUPERIORITY_RECEIPT_LOGICAL_TYPE,
@@ -28686,6 +28745,7 @@ def require_checked_superiority_promotion(
         raise ScientificPromotionError(
             "persisted superiority receipt has substituted or reordered source parents"
         )
+    _require_checked_promotion_backend()
     return receipt
 
 

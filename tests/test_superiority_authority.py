@@ -9,9 +9,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from scientist_one import scientific_design
+from scientist_one import gates, scientific_design
 from scientist_one.artifacts import ArtifactRecord, ArtifactRegistry
 from scientist_one.bounded_mean_inference import ConditionalSignResult
+from scientist_one.errors import ValidationError
 from scientist_one.experiments import (
     AblationResult as ManifestAblationResult,
     EvidenceClass,
@@ -87,6 +88,7 @@ from scientist_one.scientific_design import (
     register_scientific_result_state_projections,
     record_scientific_design_freeze,
     record_scientific_result_observed,
+    require_checked_superiority_promotion,
     require_frozen_evaluation_contract,
     require_scientific_result_promotion_authority,
     require_scientific_result_state_projections,
@@ -760,11 +762,12 @@ def _attempt_checked(values: dict[str, object], **changes: object) -> None:
     )
 
 
-def _result_promotion_candidate(values: dict[str, object]) -> dict[str, object]:
-    registry: ArtifactRegistry = values["registry"]  # type: ignore[assignment]
+def _checked_superiority_identity(
+    values: dict[str, object],
+) -> CheckedSuperiorityPromotion:
     contract: EvaluationContract = values["contract"]  # type: ignore[assignment]
     exact_sign_p = 2.0 / (2 ** 24)
-    checked = CheckedSuperiorityPromotion(
+    return CheckedSuperiorityPromotion(
         receipt_id="checked-superiority-result-1",
         contract_artifact_sha256=values["contract_record"].sha256,  # type: ignore[union-attr]
         contract_sha256=contract.sha256,
@@ -795,6 +798,11 @@ def _result_promotion_candidate(values: dict[str, object]) -> dict[str, object]:
         evaluator_version="1.0",
         scientific_evidence_eligible=True,
     )
+
+
+def _result_promotion_candidate(values: dict[str, object]) -> dict[str, object]:
+    registry: ArtifactRegistry = values["registry"]  # type: ignore[assignment]
+    checked = _checked_superiority_identity(values)
     checked_record = _put_json(
         registry,
         checked.to_dict(),
@@ -2022,6 +2030,89 @@ class CheckedSuperiorityBoundaryTests(unittest.TestCase):
                 "no supported backend-produced.*attestation",
             ):
                 _attempt_checked(values)
+
+    def test_persisted_receipt_is_compared_before_the_backend_blocker(self) -> None:
+        with TemporaryDirectory() as directory:
+            values = _registered_inputs(Path(directory))
+            registry: ArtifactRegistry = values["registry"]  # type: ignore[assignment]
+            honest = _checked_superiority_identity(values)
+            context = gates._DimensionResolutionContext(None, None, None, None, None)
+
+            def put(receipt: CheckedSuperiorityPromotion) -> str:
+                return _put_json(
+                    registry,
+                    receipt.to_dict(),
+                    logical_type="checked_superiority_promotion",
+                    role=Role.CLAIM_VERIFIER,
+                    parents=receipt.source_artifact_hashes,
+                ).sha256
+
+            def require(digest: str) -> None:
+                require_checked_superiority_promotion(
+                    registry,
+                    receipt_artifact_sha256=digest,
+                    contract=values["contract"],  # type: ignore[arg-type]
+                )
+
+            honest_hash = put(honest)
+            with self.assertRaisesRegex(
+                ScientificPromotionError, "no supported backend-produced"
+            ):
+                require(honest_hash)
+            self.assertEqual(
+                gates._resolve_checked_comparison_component_authority(
+                    registry, honest_hash, context
+                ),
+                (gates.DimensionStatus.PASS, honest.source_artifact_hashes),
+            )
+            for name, changes in (
+                (
+                    "statistics",
+                    {
+                        "improvement_effect": 0.123,
+                        "confidence_low": 0.1,
+                        "confidence_high": 0.2,
+                        "adjusted_p_value": 1e-9,
+                    },
+                ),
+                ("sample size", {"sample_size": 4096}),
+                ("candidate value", {"candidate_value": 0.75}),
+                ("baseline", {"baseline_id": "baseline-other"}),
+                ("evaluator version", {"evaluator_version": "2.0"}),
+                ("record hash", {"aggregate_record_hash": "a" * 64}),
+            ):
+                with self.subTest(changed=name):
+                    forged_hash = put(replace(honest, **changes))
+                    with self.assertRaisesRegex(
+                        ScientificPromotionError, "deterministic re-resolution"
+                    ):
+                        require(forged_hash)
+                    with self.assertRaisesRegex(
+                        ValidationError, "deterministic re-resolution"
+                    ):
+                        gates._resolve_checked_comparison_component_authority(
+                            registry, forged_hash, context
+                        )
+
+    def test_checked_receipt_with_reordered_parents_is_refused(self) -> None:
+        with TemporaryDirectory() as directory:
+            values = _registered_inputs(Path(directory))
+            receipt = _checked_superiority_identity(values)
+            record = _put_json(
+                values["registry"],
+                receipt.to_dict(),
+                logical_type="checked_superiority_promotion",
+                role=Role.CLAIM_VERIFIER,
+                parents=tuple(reversed(receipt.source_artifact_hashes)),
+            )
+            with self.assertRaisesRegex(
+                ScientificPromotionError, "reordered source parents"
+            ):
+                require_checked_superiority_promotion(
+                    values["registry"],  # type: ignore[arg-type]
+                    receipt_artifact_sha256=record.sha256,
+                    contract=values["contract"],  # type: ignore[arg-type]
+                )
 
     def test_checked_unit_bound_is_the_documented_numeric_bound(self) -> None:
         for units in (513, 1024, MAX_CHECKED_SUPERIORITY_UNITS):
