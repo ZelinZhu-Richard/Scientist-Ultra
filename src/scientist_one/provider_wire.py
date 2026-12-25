@@ -7,7 +7,9 @@ later mutation of module attributes cannot replace a contract's parser.
 
 from __future__ import annotations
 
+from datetime import date
 import math
+import re
 from types import MappingProxyType
 from typing import Any, Mapping
 
@@ -34,10 +36,17 @@ _TYPE_SCHEMA_KEYS: Mapping[str, frozenset[str]] = MappingProxyType({
     "boolean": frozenset(),
     "null": frozenset(),
 })
+_DATED_SNAPSHOT_RE = re.compile(
+    r"(?P<alias>.+)-(?P<year>[0-9]{4})-(?P<month>[0-9]{2})-(?P<day>[0-9]{2})"
+)
 
 
 class ProviderWireError(ValidationError):
     """Native provider bytes violate their source-owned wire contract."""
+
+
+class ProviderModelIdentityError(ProviderWireError):
+    """The provider answered with a model other than the requested one."""
 
 
 def _bounded_text(
@@ -447,6 +456,31 @@ def _parse_output_text(
     return output
 
 
+def _dated_snapshot_alias(model: str) -> str | None:
+    """Return the alias of one validly dated snapshot name, or ``None``."""
+
+    match = _DATED_SNAPSHOT_RE.fullmatch(model)
+    if match is None:
+        return None
+    try:
+        date(int(match["year"]), int(match["month"]), int(match["day"]))
+    except ValueError:
+        return None
+    return match["alias"]
+
+
+def openai_model_identity_matches(*, requested: str, returned: str) -> bool:
+    """Admit the requested name itself or a dated snapshot of that alias.
+
+    A request that already names a dated snapshot admits only that snapshot.
+    """
+
+    return returned == requested or (
+        _dated_snapshot_alias(requested) is None
+        and _dated_snapshot_alias(returned) == requested
+    )
+
+
 def parse_openai_response_wire(
     raw_bytes: bytes,
     *,
@@ -472,8 +506,12 @@ def parse_openai_response_wire(
     model_returned = _bounded_text(
         envelope.get("model"), "provider returned model", maximum_bytes=256
     )
-    if model_returned != requested_model:
-        raise ProviderWireError("provider returned a different model identity")
+    if not openai_model_identity_matches(
+        requested=requested_model, returned=model_returned
+    ):
+        raise ProviderModelIdentityError(
+            "provider returned a different model identity"
+        )
     usage = _usage(envelope.get("usage"))
     output = _parse_output_text(
         _openai_output_text(envelope),
@@ -524,7 +562,9 @@ def parse_deterministic_fixture_response_wire(
         envelope.get("engine"), "provider returned model", maximum_bytes=256
     )
     if model_returned != requested_model:
-        raise ProviderWireError("provider returned a different model identity")
+        raise ProviderModelIdentityError(
+            "provider returned a different model identity"
+        )
     metering = envelope.get("metering")
     if not isinstance(metering, Mapping) or set(metering) != {
         "prompt_units",
@@ -564,9 +604,11 @@ def capture_response_wire_parsers():
     namespace = globals()
     names = (
         "Mapping",
+        "ProviderModelIdentityError",
         "ProviderWireError",
         "canonical_json_bytes",
         "safe_json_loads",
+        "date",
         "math",
         "MAX_SCHEMA_DEPTH",
         "MAX_SCHEMA_ITEMS",
@@ -576,6 +618,7 @@ def capture_response_wire_parsers():
         "_SUPPORTED_SCHEMA_TYPES",
         "_COMMON_SCHEMA_KEYS",
         "_TYPE_SCHEMA_KEYS",
+        "_DATED_SNAPSHOT_RE",
         "_bounded_text",
         "_bounded_int",
         "_finite_number",
@@ -590,6 +633,8 @@ def capture_response_wire_parsers():
         "_usage",
         "_openai_output_text",
         "_parse_output_text",
+        "_dated_snapshot_alias",
+        "openai_model_identity_matches",
         "parse_openai_response_wire",
         "parse_deterministic_fixture_response_wire",
     )
@@ -636,8 +681,10 @@ def capture_response_wire_parsers():
 
 
 __all__ = [
+    "ProviderModelIdentityError",
     "ProviderWireError",
     "capture_response_wire_parsers",
+    "openai_model_identity_matches",
     "parse_deterministic_fixture_response_wire",
     "parse_openai_response_wire",
 ]
