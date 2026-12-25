@@ -107,6 +107,9 @@ MAX_COMPUTE_MEMORY_BYTES = 16 * 1024**5
 MAX_COMPUTE_STORAGE_BYTES = 128 * 1024**5
 MAX_COMPUTE_CONCURRENCY = 256
 MAX_BATCH_SIZE = 1_000_000
+# Planning assumption, not a host measurement. Persisted execution plans are
+# later recomputed from this same value, so it must stay fixed.
+LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES = 2 * 1024**3
 LOCAL_PROCESS_TERM_GRACE_SECONDS = 0.5
 LOCAL_PROCESS_KILL_GRACE_SECONDS = 2.0
 LOCAL_MAC_SANDBOX_EXECUTABLE = "/usr/bin/sandbox-exec"
@@ -1053,7 +1056,12 @@ def plan_adaptive_execution(
     worker_overhead_bytes: int,
     concurrency_cap: int | None = None,
 ) -> AdaptiveExecutionPlan:
-    """Deterministically choose memory, concurrency, and batch size."""
+    """Deterministically choose memory, concurrency, and batch size.
+
+    ``observed_available_memory_bytes`` is the caller's planning budget. This
+    function does not measure the host, and the plan does not record whether
+    the caller measured the value or assumed it.
+    """
 
     if not isinstance(profile, ComputeProfile) or not isinstance(estimate, ResourceEstimate):
         raise ExperimentError("adaptive planning requires typed profile and estimate")
@@ -2640,6 +2648,12 @@ class LocalMacBackend:
     the intended launch for technical review; it is not proof against a
     coherent same-user path race. Scientific authority still belongs to the
     source-owned registry resolver above this backend.
+
+    ``observed_available_memory_bytes`` keeps its historical name, but its
+    default is the fixed ``LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES`` planning
+    budget. The backend never measures host memory, so a persisted plan is not
+    evidence that this memory was free. Live host admission belongs to the
+    resource controller.
     """
 
     backend_id = "local-mac"
@@ -2657,7 +2671,7 @@ class LocalMacBackend:
         *,
         allowed_executables: Iterable[str],
         execution_runner: ExecutionRunner | None = None,
-        observed_available_memory_bytes: int = 2 * 1024**3,
+        observed_available_memory_bytes: int = LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES,
         maximum_concurrency_cap: int = 1,
         queue_timeout_seconds: float = 30.0,
         validated_mps_artifact_sha256s: Iterable[str] = (),
@@ -15067,6 +15081,7 @@ __all__ = [
     "GPUCloudSubmissionPlan",
     "GPURequeueLineage",
     "JobStatus",
+    "LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES",
     "LocalDescendantProcessError",
     "LocalMacBackend",
     "LOCAL_MAC_EXECUTION_INPUT_BINDING_SCHEMA",

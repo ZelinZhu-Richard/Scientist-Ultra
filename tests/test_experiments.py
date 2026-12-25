@@ -27,6 +27,7 @@ from scientist_one.experiments import (
     FakeGPUCloudBackend,
     FrozenRunSpec,
     GPUCloudCapabilities,
+    LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES,
     LocalMacBackend,
     LocalMacExecutionMode,
     NetworkUseStatus,
@@ -376,6 +377,35 @@ class ComputeProfileTests(unittest.TestCase):
                 bytes_per_sample=64 * 1024**2,
                 worker_overhead_bytes=256 * 1024**2,
             )
+
+    def test_default_local_memory_budget_is_a_replayable_assumption(self) -> None:
+        # The default is a fixed planning budget. A host probe here would make
+        # persisted plans impossible to recompute during later verification.
+        self.assertEqual(LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES, 2 * 1024**3)
+        self.assertIn(
+            "LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES", LocalMacBackend.__doc__ or ""
+        )
+        run_spec = spec("run-assumed-memory")
+        with tempfile.TemporaryDirectory() as directory:
+            backend = LocalMacBackend(
+                directory,
+                allowed_executables=("/usr/bin/true",),
+                execution_runner=lambda *_: ExecutionResult(1),
+                execution_mode=LocalMacExecutionMode.INJECTED_DIAGNOSTIC,
+            )
+            receipt = backend.submit(run_spec, idempotency_key="assumed-memory")
+        self.assertEqual(
+            receipt.execution_plan_sha256,
+            plan_adaptive_execution(
+                run_spec.compute_profile,
+                run_spec.resource_estimate,
+                observed_available_memory_bytes=LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES,
+                pending_tasks=len(run_spec.seeds),
+                bytes_per_sample=run_spec.bytes_per_sample,
+                worker_overhead_bytes=run_spec.worker_overhead_bytes,
+                concurrency_cap=1,
+            ).sha256,
+        )
 
     def test_run_spec_binds_scientific_and_compute_controls_separately(self) -> None:
         local = spec("run-local-project")
