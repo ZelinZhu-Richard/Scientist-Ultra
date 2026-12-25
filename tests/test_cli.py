@@ -62,7 +62,8 @@ from scientist_one.resources import ResourceAction, ResourceController
 from scientist_one.roles import Role
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_CHECKOUT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = _CHECKOUT_ROOT
 ORIGINAL_RESOURCE_EVALUATE = ResourceController.evaluate
 
 
@@ -274,12 +275,15 @@ class _CliFixtureOwner:
 
 
 @contextlib.contextmanager
-def _captured_evidence_dispatch():
+def _captured_evidence_dispatch(*, rebind: bool = False):
     """Provide the exact captured-runner contract in a normal focused test."""
 
     import scientist_one.orchestrator as orchestration_module
 
-    if "_scientist_one_captured_evidence_capability" in sys.__dict__:
+    if (
+        not rebind
+        and "_scientist_one_captured_evidence_capability" in sys.__dict__
+    ):
         yield
         return
     paths = (PROJECT_ROOT / "scripts" / "scientist_one_cli.py",) + tuple(
@@ -350,6 +354,75 @@ def _without_sys_attribute(name: str):
     finally:
         if original is not missing:
             sys.__dict__[name] = original
+
+
+def use_isolated_project_root(case: unittest.TestCase, *modules: object) -> Path:
+    """Run one test case in a disposable project root with a synthetic receipt.
+
+    The production receipt and captured-root checks run unchanged. Only the
+    location differs: exact source copies in an owned temporary directory, so
+    no test needs, reads or changes the real checkout's private run state. Each
+    module's ``PROJECT_ROOT`` names the disposable root during the test.
+    """
+
+    temporary = tempfile.TemporaryDirectory(prefix="scientist-one-isolated-root-")
+    case.addCleanup(temporary.cleanup)
+    root = Path(temporary.name).resolve(strict=True) / "ScientistOne"
+    for directory in (
+        "src/scientist_one", "scripts", "configs", "fixtures/calibration", "runs",
+        "artifacts", "reports", "state", ".scientist-one-build/tmp",
+    ):
+        (root / directory).mkdir(parents=True)
+    for pattern in (
+        "src/scientist_one/*.py", "scripts/scientist_one_cli.py", "configs/*.json",
+        "fixtures/*.json", "fixtures/calibration/*.json",
+    ):
+        for source in sorted(_CHECKOUT_ROOT.glob(pattern)):
+            target = root / source.relative_to(_CHECKOUT_ROOT)
+            shutil.copyfile(source, target)
+            case.assertEqual(target.read_bytes(), source.read_bytes())
+    # A new fixture receipt, never a copy of a real one or a claim of approval.
+    (root / "state" / "APP_SESSION_BOOTSTRAP.json").write_text(
+        json.dumps(
+            {
+                "app_session_bootstrap": "PASS",
+                "canonical_project_root": str(root),
+                "classification": "NEW_TEST_FIXTURE",
+                "scientific_evidence": False,
+                "app_approval_claimed": False,
+                "human_e4_authority": False,
+                "bootstrap_checks": [
+                    {
+                        "check": "fresh_owned_root_and_exact_source_copies",
+                        "result": "PASS",
+                        "scope": "Measured local test preparation only.",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    case.addCleanup(os.chdir, os.getcwd())
+    os.chdir(root)
+    this_module = sys.modules[__name__]
+    for module in {id(item): item for item in (this_module, *modules)}.values():
+        case.enterContext(mock.patch.object(module, "PROJECT_ROOT", root))
+    # The host's free disk is not under test here. This is the controller's own
+    # injectable probe; every threshold and decision rule stays in force.
+    case.enterContext(
+        mock.patch.dict(
+            ResourceController.__init__.__kwdefaults__,
+            {
+                "disk_usage_probe": lambda _path: types.SimpleNamespace(
+                    total=10**12, used=10**9, free=10**12 - 10**9
+                )
+            },
+        )
+    )
+    if "_scientist_one_captured_evidence_capability" in sys.__dict__:
+        # The captured suite worker is bound to the checkout that launched it.
+        case.enterContext(_captured_evidence_dispatch(rebind=True))
+    return root
 
 
 class ParserTests(unittest.TestCase):
@@ -784,6 +857,7 @@ class PackagingResourceAuthorityProjectionTests(unittest.TestCase):
 
 class OrchestratorTests(unittest.TestCase):
     def setUp(self) -> None:
+        use_isolated_project_root(self)
         self.orchestrator = ScientistOneOrchestrator(PROJECT_ROOT)
         self._fixture_owner = _CliFixtureOwner(PROJECT_ROOT)
         self.addCleanup(self._fixture_owner.archive)
@@ -2559,6 +2633,9 @@ class OrchestratorTests(unittest.TestCase):
 
 
 class ImmutablePublishSecurityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        use_isolated_project_root(self)
+
     def test_project_resource_execution_is_serialized_across_processes(self) -> None:
         with tempfile.TemporaryDirectory(
             dir=PROJECT_ROOT / ".scientist-one-build" / "tmp"

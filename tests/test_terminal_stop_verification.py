@@ -26,6 +26,7 @@ _CLEANUP_METADATA_LIMIT = 512
 
 class TerminalStopVerificationTests(unittest.TestCase):
     def setUp(self):
+        fixtures.use_isolated_project_root(self, sys.modules[__name__])
         self._owned_run_ids = []
         self._cleanup_incomplete = False
         self.addCleanup(self._archive_owned_runs)
