@@ -1459,8 +1459,11 @@ class ArtifactRegistry:
         )
         os.close(directory_fd)
 
-        # A killed writer may have left this exact artifact half published.
-        # Complete that publication; other unfinished entries still refuse.
+        # A killed writer may have left a second, temporary name of this exact
+        # artifact.  Dropping it is safe.  An object without metadata is not
+        # completed here: a registry cannot tell an unfinished publication from
+        # the lost metadata of evidence that a ledger already names.  Recovery
+        # knows the ledger and owns that decision.
         self._finish_interrupted_link(guard, object_relative)
         self._finish_interrupted_link(guard, metadata_relative)
 
@@ -1495,12 +1498,7 @@ class ArtifactRegistry:
             raise ArtifactCollisionError(
                 "artifact registry is corrupt before publication"
             ) from exc
-        # The only tolerated defect is this artifact's own object without its
-        # metadata; the publication below re-reads and compares its bytes.
-        if not current.valid and (
-            current.errors != (ORPHAN_OBJECT_ERROR,)
-            or current.orphan_paths != (object_relative.as_posix(),)
-        ):
+        if not current.valid:
             raise ArtifactCollisionError(
                 "artifact registry is corrupt before publication"
             )
@@ -2201,26 +2199,38 @@ class ArtifactRegistry:
         return tuple(sorted(candidates))
 
     def quarantine_incomplete(
-        self, *, committed_digests: Iterable[str] = ()
+        self, *, committed_digests: Iterable[str] | None = None
     ) -> tuple[str, ...]:
         """Recover interrupted publications without discarding their bytes.
 
         Partial files are copied and logically quarantined.  An object whose
         metadata was never published is copied to quarantine and then removed
         from the content store, but only if every other entry verifies, no
-        record names it, and it is not one of ``committed_digests``.
+        record names it, and it is not one of ``committed_digests``.  Without
+        that argument the caller cannot say what a ledger already names, so
+        such an object is left in place and stays refused.
+
+        An ``ArtifactError`` carries the entries that were already set aside in
+        its ``quarantined_paths`` attribute.
         """
 
-        committed = frozenset(committed_digests)
-        lock = self._open_mutation_lock()
+        committed = (
+            None if committed_digests is None else frozenset(committed_digests)
+        )
+        moved: list[str] = []
         try:
-            self._finish_interrupted_links_locked(lock)
-            quarantined = self._quarantine_partials_locked(lock)
-            return quarantined + self._quarantine_orphan_objects_locked(
-                lock, committed
-            )
-        finally:
-            self._unlock_mutation(lock)
+            lock = self._open_mutation_lock()
+            try:
+                self._finish_interrupted_links_locked(lock)
+                self._quarantine_partials_locked(lock, moved=moved)
+                if committed is not None:
+                    self._quarantine_orphan_objects_locked(lock, committed, moved)
+            finally:
+                self._unlock_mutation(lock)
+        except ArtifactError as exc:
+            exc.quarantined_paths = tuple(moved)  # type: ignore[attr-defined]
+            raise
+        return tuple(moved)
 
     def remove_empty_prefixes(self) -> None:
         """Remove digest-prefix directories that no longer hold any entry.
@@ -2297,10 +2307,11 @@ class ArtifactRegistry:
         self,
         guard: _RegistryMutationLock,
         committed: frozenset[str],
-    ) -> tuple[str, ...]:
+        moved: list[str],
+    ) -> None:
         current = self._verify_all_locked(guard)
         if current.errors != (ORPHAN_OBJECT_ERROR,):
-            return ()
+            return
         orphans = tuple(Path(item) for item in current.orphan_paths)
         for relative in orphans:
             if (
@@ -2316,15 +2327,13 @@ class ArtifactRegistry:
                 raise ArtifactCorruptionError(
                     "committed artifact metadata is absent"
                 )
-        quarantined: list[str] = []
         for relative in orphans:
-            quarantined.append(
+            moved.append(
                 self._quarantine_copy_locked(
                     guard, relative, reason="OBJECT_WITHOUT_METADATA"
                 )
             )
             self._remove_quarantined_object_locked(guard, relative)
-        return tuple(quarantined)
 
     def _remove_quarantined_object_locked(
         self, guard: _RegistryMutationLock, relative: Path
@@ -2374,9 +2383,13 @@ class ArtifactRegistry:
             os.close(directory_fd)
 
     def _quarantine_partials_locked(
-        self, guard: _RegistryMutationLock, *, digest: str | None = None
-    ) -> tuple[str, ...]:
-        quarantined: list[str] = []
+        self,
+        guard: _RegistryMutationLock,
+        *,
+        digest: str | None = None,
+        moved: list[str] | None = None,
+    ) -> None:
+        quarantined = [] if moved is None else moved
         for path in self._incomplete_paths_locked(guard):
             if digest is not None:
                 match = PARTIAL_NAME_RE.fullmatch(path.name)
@@ -2388,7 +2401,6 @@ class ArtifactRegistry:
                     guard, relative, reason="INCOMPLETE_WRITE"
                 )
             )
-        return tuple(quarantined)
 
     def _quarantine_copy_locked(
         self, guard: _RegistryMutationLock, relative: Path, *, reason: str

@@ -32,6 +32,7 @@ from .artifacts import (
 from .errors import (
     ArtifactError,
     PathSecurityError,
+    ScientistOneError,
     UnsafeSerializationError,
     ValidationError,
 )
@@ -1824,50 +1825,96 @@ class RecoveryManager:
                 raise
         return tuple(records)
 
-    def _recover_interrupted_registry(
-        self,
-        registry: ArtifactRegistry,
+    @staticmethod
+    def _ledger_artifact_digests(
         events: Sequence[Mapping[str, object]],
-    ) -> list[QuarantineRecord]:
-        """Set aside unfinished publications, never a ledger-bound artifact.
-
-        A refusal is not an error here: the registry stays invalid and the
-        caller's validation reports it.
-        """
-
+    ) -> frozenset[str]:
         committed: set[str] = set()
         for event in events:
             hashes = event.get("artifact_hashes")
             if isinstance(hashes, (list, tuple)):
                 committed.update(item for item in hashes if isinstance(item, str))
-        records: list[QuarantineRecord] = []
+        return frozenset(committed)
+
+    def _registry_quarantine_record(self, quarantined: str) -> QuarantineRecord:
+        sidecar = quarantined + LOGICAL_QUARANTINE_METADATA_SUFFIX
+        value = safe_json_loads(
+            read_confined_bytes(
+                self.project_root,
+                sidecar,
+                reject_hardlinks=True,
+                max_bytes=self.maximum_metadata_bytes,
+            ),
+            max_bytes=self.maximum_metadata_bytes,
+        )
+        return QuarantineRecord(
+            original_relative_path=value["original_relative_path"],
+            quarantine_relative_path=quarantined,
+            reason=value["reason"],
+            size_bytes=value["size_bytes"],
+            sha256=value["sha256"],
+            metadata_relative_path=sidecar,
+        )
+
+    def _recover_interrupted_registry(
+        self,
+        registry: ArtifactRegistry,
+        ledger_path: str | os.PathLike[str],
+        events: Sequence[Mapping[str, object]],
+    ) -> tuple[list[QuarantineRecord], str | None]:
+        """Set aside unfinished publications, never a ledger-bound artifact.
+
+        Only the registry that lives beside this ledger can be judged by it.
+        In any other registry an object without metadata may be the evidence
+        of a different run, so it stays in place and stays refused.  Entries
+        that were moved before a failure are reported together with it.
+        """
+
+        exclusive = (
+            registry.objects_path.parent.parent
+            == self._relative_path(ledger_path).parent
+        )
+        moved: tuple[str, ...]
+        failure: str | None = None
         try:
-            for quarantined in registry.quarantine_incomplete(
-                committed_digests=committed
-            ):
-                sidecar = quarantined + LOGICAL_QUARANTINE_METADATA_SUFFIX
-                value = safe_json_loads(
-                    read_confined_bytes(
-                        self.project_root,
-                        sidecar,
-                        reject_hardlinks=True,
-                        max_bytes=self.maximum_metadata_bytes,
-                    ),
-                    max_bytes=self.maximum_metadata_bytes,
+            moved = registry.quarantine_incomplete(
+                committed_digests=(
+                    self._ledger_artifact_digests(events) if exclusive else None
                 )
-                records.append(
-                    QuarantineRecord(
-                        original_relative_path=value["original_relative_path"],
-                        quarantine_relative_path=quarantined,
-                        reason=value["reason"],
-                        size_bytes=value["size_bytes"],
-                        sha256=value["sha256"],
-                        metadata_relative_path=sidecar,
-                    )
-                )
-        except (ArtifactError, PathSecurityError, ValidationError):
-            pass
-        return records
+            )
+        except (ArtifactError, PathSecurityError, ValidationError) as exc:
+            moved = getattr(exc, "quarantined_paths", ())
+            failure = str(exc)
+        return [self._registry_quarantine_record(item) for item in moved], failure
+
+    def _lost_ledger_artifacts(
+        self,
+        registry: ArtifactRegistry,
+        events: Sequence[Mapping[str, object]],
+        records: Sequence[Mapping[str, object]],
+    ) -> tuple[str, ...]:
+        """Name ledger-bound objects that an earlier recovery set aside."""
+
+        committed = self._ledger_artifact_digests(events) - {
+            str(record.get("sha256")) for record in records
+        }
+        if not committed:
+            return ()
+        directory = self.project_root / registry.quarantine_path
+        try:
+            names = os.listdir(directory)
+        except FileNotFoundError:
+            return ()
+        lost = set()
+        for name in names:
+            if not name.endswith(".quarantine"):
+                continue
+            item = self._registry_quarantine_record(
+                (registry.quarantine_path / name).as_posix()
+            )
+            if item.reason == "OBJECT_WITHOUT_METADATA" and item.sha256 in committed:
+                lost.add(item.sha256)
+        return tuple(sorted(lost))
 
     def create_checkpoint(
         self,
@@ -3175,13 +3222,41 @@ class RecoveryManager:
             artifacts = ArtifactValidationResult(True, 0, ())
         else:
             artifacts = self.validate_artifacts(artifact_registry)
-            if not artifacts.valid and isinstance(artifact_registry, ArtifactRegistry):
-                quarantined.extend(
-                    self._recover_interrupted_registry(
-                        artifact_registry, ledger.events
+            if isinstance(artifact_registry, ArtifactRegistry):
+                failure: str | None = None
+                try:
+                    if not artifacts.valid:
+                        moved, failure = self._recover_interrupted_registry(
+                            artifact_registry, ledger_path, ledger.events
+                        )
+                        quarantined.extend(moved)
+                        artifacts = self.validate_artifacts(artifact_registry)
+                    if artifacts.valid and failure is None:
+                        lost = self._lost_ledger_artifacts(
+                            artifact_registry, ledger.events, artifacts.records
+                        )
+                        if lost:
+                            failure = (
+                                "ledger-bound artifact was set aside: "
+                                + ", ".join(lost)
+                            )
+                except (OSError, KeyError, TypeError, ScientistOneError) as exc:
+                    failure = f"registry quarantine is unreadable: {exc}"
+                if artifacts.valid and failure is not None:
+                    return RecoveryReport(
+                        ResumeAction.STOP_SECURITY,
+                        (f"REGISTRY_RECOVERY_FAILED:{failure}",),
+                        True,
+                        ledger.event_count,
+                        ledger.head_hash,
+                        False,
+                        (),
+                        tuple(quarantined),
+                        None,
+                        derived,
+                        False,
+                        False,
                     )
-                )
-                artifacts = self.validate_artifacts(artifact_registry)
         if not artifacts.valid:
             action = persisted_stop_action or (
                 ResumeAction.STOP_SECURITY
@@ -3251,7 +3326,9 @@ class RecoveryManager:
             quarantined.extend(
                 self.quarantine_incomplete(incomplete_paths, protected_paths=protected)
             )
-            if quarantined and isinstance(artifact_registry, ArtifactRegistry):
+            if isinstance(artifact_registry, ArtifactRegistry):
+                # Also when this call moved nothing: an earlier recovery or a
+                # writer may have been stopped just before this point.
                 try:
                     artifact_registry.remove_empty_prefixes()
                 except ArtifactError as exc:
