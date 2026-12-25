@@ -285,6 +285,10 @@ class ExperimentIntegrityError(IntegrityError):
     """Experiment output no longer matches its frozen bindings."""
 
 
+class LocalDescendantProcessError(ExperimentIntegrityError):
+    """A local worker exited while processes in its own group kept running."""
+
+
 class SubmissionConflictError(ExperimentError):
     """An idempotency or scientific-run identity was reused inconsistently."""
 
@@ -4414,10 +4418,55 @@ class LocalMacBackend:
         timeout_seconds: float,
     ) -> bool:
         deadline = time.monotonic() + timeout_seconds
-        while cls._process_group_exists(process_group_id):
+        while True:
+            try:
+                if not cls._process_group_exists(process_group_id):
+                    return True
+            except ExperimentIntegrityError:
+                # macOS reports EPERM for a group whose remaining members are
+                # all unreaped zombies. Retry, but stay closed at the deadline.
+                if time.monotonic() >= deadline:
+                    raise
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.01)
+
+    @staticmethod
+    def _process_group_id_was_reused(active: _ActiveLocalProcess) -> bool:
+        """Return whether the reaped leader's number now names a foreign process.
+
+        The kernel does not reuse a PID while a process group with that number
+        still has members. A process that carries the reaped leader's PID thus
+        proves that the original group is empty and must not be signalled.
+        """
+
+        if active.process.returncode is None:
+            return False
+        try:
+            os.getpgid(active.process_group_id)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    @classmethod
+    def _terminate_surviving_descendants(cls, active: _ActiveLocalProcess) -> bool:
+        """Stop group members that outlive their reaped leader; report any found.
+
+        A helper that is already exiting gets the short termination grace.
+        Processes that moved to another process group are not observable here.
+        """
+
+        with active.termination_lock:
+            if cls._process_group_id_was_reused(
+                active
+            ) or cls._wait_for_process_group_exit(
+                active.process_group_id,
+                LOCAL_PROCESS_TERM_GRACE_SECONDS,
+            ):
+                return False
+        cls._terminate_process_group(active)
         return True
 
     @classmethod
@@ -4436,9 +4485,13 @@ class LocalMacBackend:
                 raise ExperimentIntegrityError(
                     "refusing to terminate an unvalidated or caller-owned process group"
                 )
+            if cls._process_group_id_was_reused(active):
+                return int(process.returncode)
+            # EPERM can mean that only zombies remain. The bounded liveness
+            # checks below still fail closed when the group does not go away.
             try:
                 os.killpg(process_group_id, signal.SIGTERM)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             if process.poll() is None:
                 try:
@@ -4451,7 +4504,7 @@ class LocalMacBackend:
             ):
                 try:
                     os.killpg(process_group_id, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
             if process.poll() is None:
                 try:
@@ -4596,6 +4649,17 @@ class LocalMacBackend:
             if stdout_thread.is_alive() or stderr_thread.is_alive():
                 self._terminate_process_group(active)
                 raise ExperimentIntegrityError("subprocess log drain did not terminate")
+            if self._terminate_surviving_descendants(active) and returncode in {
+                0,
+                PREEMPTED_EXIT_CODE,
+            }:
+                with self._lock:
+                    cancelled = job.state is RunState.CANCELLED
+                if not cancelled:
+                    raise LocalDescendantProcessError(
+                        "local worker exited while descendant processes were "
+                        "still running; they were terminated"
+                    )
             result = ExecutionResult(
                 returncode=returncode,
                 stdout=captured.get("stdout", b""),
@@ -14929,6 +14993,7 @@ __all__ = [
     "GPUCloudSubmissionPlan",
     "GPURequeueLineage",
     "JobStatus",
+    "LocalDescendantProcessError",
     "LocalMacBackend",
     "LOCAL_MAC_EXECUTION_INPUT_BINDING_SCHEMA",
     "LocalMacIsolationMode",

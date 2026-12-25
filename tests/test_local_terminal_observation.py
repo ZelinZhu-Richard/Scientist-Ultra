@@ -19,6 +19,7 @@ from scientist_one.experiments import (
     ExperimentError,
     ExperimentIntegrityError,
     ExperimentPhase,
+    LocalDescendantProcessError,
     LocalMacBackend,
     LocalMacExecutionMode,
     RunState,
@@ -126,6 +127,10 @@ if MODE == "unsafe-parent":
 write("output-manifest.json", json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode() + b"\\n")
 if MODE == "manifest-failure":
     sys.exit(7)
+if MODE == "surviving-descendant":
+    import subprocess
+    subprocess.Popen(["/bin/sleep", "60"], stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 """
 
 
@@ -483,6 +488,29 @@ class LocalTerminalObservationTests(unittest.TestCase):
             b"actual",
         )
         self.assertNotIn(b"SECRET", observation.payload)
+        self.assertEqual(
+            self.backend().recover_terminal_observation(
+                run_spec, idempotency_key="fresh-key"
+            ),
+            observation,
+        )
+
+    def test_descendant_surviving_clean_exit_is_recorded_as_failure(self):
+        run_spec, paths = self.fixture("surviving-descendant")
+        backend = self.backend()
+        with self.assertRaises(LocalDescendantProcessError):
+            backend.submit(
+                run_spec, idempotency_key="terminal-key", input_artifact_paths=paths
+            )
+        observation = backend.collect_terminal_observation(
+            f"local-{run_spec.sha256[:20]}"
+        )
+        self.assertEqual(
+            (observation.state, observation.reason, observation.returncode),
+            ("FAILED", "EXECUTION_EXCEPTION", 0),
+        )
+        self.assertTrue(observation.log_capture_complete)
+        self.assertIsNone(observation.accepted_manifest_sha256)
         self.assertEqual(
             self.backend().recover_terminal_observation(
                 run_spec, idempotency_key="fresh-key"
