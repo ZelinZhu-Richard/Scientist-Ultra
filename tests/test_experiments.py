@@ -1005,9 +1005,9 @@ class LocalMacControlTests(unittest.TestCase):
                 if finished == 1:
                     self._write_bound_checkpoint(run_spec, job_directory, environment)
                     return ExecutionResult(75, stdout=b"first")
-                if finished == 2:
-                    write_manifest(run_spec, job_directory)
-                return ExecutionResult(0, stdout=b"leg %d" % finished)
+                self.assertEqual(finished, 2, "a finished job must not run again")
+                write_manifest(run_spec, job_directory)
+                return ExecutionResult(0, stdout=b"second")
 
             run_spec = spec("run-waiting-resume")
             waiting = self._diagnostic_backend(root, runner)
@@ -1021,13 +1021,44 @@ class LocalMacControlTests(unittest.TestCase):
 
             with mock.patch.object(waiting, "_execution_slots") as slots:
                 slots.acquire.side_effect = other_backend_first
-                self.assertEqual(waiting.resume(job_id).state, RunState.SUCCEEDED)
+                with self.assertRaisesRegex(ExperimentIntegrityError, "recover it"):
+                    waiting.resume(job_id)
+                slots.release.assert_called_once_with()
             self.assertEqual(
                 self._never_running_backend(root)
                 .recover(run_spec, idempotency_key="waiting-again")
                 .state,
                 RunState.SUCCEEDED,
             )
+
+    def test_checkpoint_changed_during_the_wait_is_not_resumed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            launches = 0
+
+            def runner(run_spec, job_directory, environment):
+                nonlocal launches
+                launches += 1
+                self._write_bound_checkpoint(run_spec, job_directory, environment)
+                return ExecutionResult(75)
+
+            backend = self._diagnostic_backend(root, runner)
+            job_id = backend.submit(
+                spec("run-changed-wait"), idempotency_key="changed-wait"
+            ).job_id
+            checkpoint = backend._jobs[job_id].directory / "checkpoint.json"
+
+            def change(timeout=None):
+                value = dict(safe_json_loads(checkpoint.read_bytes()))
+                checkpoint.write_bytes(canonical_json_bytes({**value, "step": 2}))
+                return True
+
+            with mock.patch.object(backend, "_execution_slots") as slots:
+                slots.acquire.side_effect = change
+                with self.assertRaisesRegex(ExperimentIntegrityError, "changed"):
+                    backend.resume(job_id)
+                slots.release.assert_called_once_with()
+            self.assertEqual(launches, 1)
 
     def test_log_planted_during_a_resume_is_still_a_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

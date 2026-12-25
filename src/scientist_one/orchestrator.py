@@ -7280,14 +7280,13 @@ class ScientistOneOrchestrator:
                 profile.get(name) if isinstance(profile.get(name), dict) else {}
                 for profile in (payload["hardware_profile"], observed["hardware_profile"])
             )
-            if "status" not in saved or "value" not in saved:
+            if "value" not in saved or saved.get("status") not in (
+                "AVAILABLE", "UNAVAILABLE", "ERROR", "DENIED",
+            ):
                 raise _InterruptedEvidenceMismatch(
                     f"preflight evidence has no {name} observation"
                 )
-            if (
-                saved["status"] in {"UNAVAILABLE", "ERROR", "DENIED"}
-                and saved["value"] is None
-            ):
+            if saved["status"] != "AVAILABLE" and saved["value"] is None:
                 # Nothing was observed then, so nothing can disagree now, and
                 # waiting could never supply it.
                 continue

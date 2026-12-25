@@ -669,6 +669,9 @@ class InterruptedTransitionTests(SyntheticRunTests):
         def malformed_probe(report):
             report["hardware_profile"]["physical_cpu_count"] = "unknown"
 
+        def malformed_status(report):
+            report["hardware_profile"]["physical_cpu_count"]["status"] = ["ERROR"]
+
         def device(report):
             report["device_selection"]["selected"] = "other"
 
@@ -679,6 +682,7 @@ class InterruptedTransitionTests(SyntheticRunTests):
             memory,
             no_profile,
             malformed_probe,
+            malformed_status,
             device,
         ):
             with self.subTest(change=change):

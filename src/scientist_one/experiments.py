@@ -5564,12 +5564,18 @@ class LocalMacBackend:
                 self._record_job_outcome(job)
                 return self._receipt(job)
             try:
-                # After the wait: another backend may have resumed the job.
+                # Another backend may have resumed the job during the wait.
+                if self._load_job_outcome(job) is not None:
+                    raise ExperimentIntegrityError(
+                        "job outcome was recorded before this resume; recover it"
+                    )
+                if self._bound_checkpoint_sha256(job) != (checkpoint_sha256, True):
+                    raise ExperimentIntegrityError("checkpoint changed before resume")
                 job.resume_logs = self._resume_log_names(job)
-            except ExperimentIntegrityError:
+            except Exception:
                 self._execution_slots.release()
                 job.state = RunState.PREEMPTED
-                job.reason = "LOCAL_RESUME_LOGS_UNREADABLE"
+                job.reason = "LOCAL_RESUME_NO_LONGER_VALID"
                 raise
             log_index = self._next_resume_log_index(job)
             job.state = RunState.RUNNING
