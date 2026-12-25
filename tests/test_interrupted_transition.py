@@ -7,6 +7,7 @@ authority; no private receipt of the real workspace is read.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import replace
 import json
 import os
@@ -20,9 +21,13 @@ from unittest import mock
 sys._scientist_one_test_runner = True  # type: ignore[attr-defined]
 
 from scientist_one import orchestrator as kernel
+from scientist_one.artifacts import ArtifactRegistry
+from scientist_one.errors import ArtifactCollisionError, ScientistOneError
 from scientist_one.ledger import EventLedger
 from scientist_one.orchestrator import ScientistOneOrchestrator
+from scientist_one.recovery import RecoveryManager
 from scientist_one.resources import ResourceAction, ResourceController
+from scientist_one.roles import Role
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -88,9 +93,12 @@ class SyntheticRunTests(unittest.TestCase):
 
         for patcher in (
             mock.patch.object(ResourceController, "evaluate", idle),
-            # The modules under test were loaded from the original checkout;
-            # the temporary root holds byte-identical copies.
+            # The modules under test were loaded from the original checkout,
+            # directly or by the captured test launcher; the temporary root
+            # holds byte-identical copies.
             mock.patch.object(kernel, "_validate_loaded_project_modules"),
+            mock.patch.object(kernel, "_validate_captured_source_attestation"),
+            mock.patch.object(kernel, "_captured_project_root", return_value=None),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -188,6 +196,385 @@ class PreflightPauseTests(SyntheticRunTests):
                     result = self.orchestrator.advance_once(run_id)
                 self.assertEqual(result["terminal_state"], "STOP_BUDGET")
                 self.assertIs(result["resumable"], False)
+
+
+class _Killed(BaseException):
+    """Stop the process model at one point; no handler may swallow it."""
+
+
+@contextlib.contextmanager
+def kill(state: str, point: str):
+    """Stop one stage at one durable write boundary of its transition."""
+
+    artifact = ScientistOneOrchestrator._artifact
+    record_event = EventLedger.record
+    checkpoint = RecoveryManager.create_checkpoint
+    admit = ScientistOneOrchestrator._bind_registered_control_artifact
+    committed = []
+
+    def artifact_cut(self, manifest, *args, **kwargs):
+        value = artifact(self, manifest, *args, **kwargs)
+        if point == "first artifact" and manifest["current_state"] == state:
+            raise _Killed
+        return value
+
+    def record_cut(self, **event):
+        source, destination = (
+            getattr(event[key], "value", event[key])
+            for key in ("state_before", "requested_state_after")
+        )
+        edge = source != destination
+        named = source == state
+        recovery = "interrupted_transition_recovery" in event["metadata"]
+        if named and edge and point == "before event":
+            raise _Killed
+        if named and edge and point == "torn event":
+            with open(self.path, "ab") as stream:
+                stream.write(b'{"torn":')
+            raise _Killed
+        value = record_event(self, **event)
+        if named and edge:
+            committed.append(value)
+            if point == "after event":
+                raise _Killed
+        rubric = event["reason"].startswith("freeze exact paper-readiness rubric")
+        if point == "after rubric event" and rubric:
+            raise _Killed
+        if point == "after recovery event" and recovery and not edge:
+            raise _Killed
+        return value
+
+    def checkpoint_cut(self, *args, **kwargs):
+        if committed and point == "before external checkpoint":
+            raise _Killed
+        value = checkpoint(self, *args, **kwargs)
+        if committed and point == "before manifest":
+            raise _Killed
+        return value
+
+    def admit_cut(self, manifest, key, record):
+        if point == "before rubric event" and key == "paper_readiness_rubric":
+            raise _Killed
+        return admit(self, manifest, key, record)
+
+    with mock.patch.object(
+        ScientistOneOrchestrator, "_artifact", artifact_cut
+    ), mock.patch.object(EventLedger, "record", record_cut), mock.patch.object(
+        RecoveryManager, "create_checkpoint", checkpoint_cut
+    ), mock.patch.object(
+        ScientistOneOrchestrator, "_bind_registered_control_artifact", admit_cut
+    ):
+        yield
+
+
+class InterruptedTransitionTests(SyntheticRunTests):
+    def interrupt(self, run_id: str, state: str, point: str) -> None:
+        with kill(state, point), self.assertRaises(_Killed):
+            self.fresh("resume", run_id).resume(run_id)
+
+    def assert_pending(self, run_id: str) -> dict:
+        before = self.manifest(run_id)
+        status = self.fresh("status", run_id).status(run_id)
+        self.assertEqual(status["status"], "INTERRUPTED_TRANSITION_PENDING")
+        self.assertIs(status["resumable"], True)
+        self.assertEqual(status["safe_resume_command"][-1], run_id)
+        self.assertEqual(self.manifest(run_id), before)
+        return status["interrupted_transition"]
+
+    def recoveries(self, run_id: str) -> list[dict]:
+        return [
+            event.metadata["interrupted_transition_recovery"]
+            for event in self.events(run_id)
+            if "interrupted_transition_recovery" in event.metadata
+        ]
+
+    def assert_security_stop(self, run_id: str) -> None:
+        self.assertNotEqual(
+            self.status_name(run_id), "INTERRUPTED_TRANSITION_PENDING"
+        )
+        result = self.fresh("resume", run_id).resume(run_id)
+        self.assertEqual(result["current_state"], "STOP_SECURITY")
+        self.assertIs(result["resumable"], False)
+
+    def status_name(self, run_id: str) -> str:
+        try:
+            return self.fresh("status", run_id).status(run_id)["status"]
+        except (kernel.OrchestrationError, ScientistOneError) as exc:
+            return type(exc).__name__
+
+    def test_early_stages_continue_from_every_write_boundary(self) -> None:
+        run_id = self.fresh("demo").start()["run_id"]
+        cuts = (
+            ("CALIBRATE", "first artifact"),
+            ("CALIBRATE", "before event"),
+            ("CALIBRATE", "after event"),
+            ("CHARTER", "before external checkpoint"),
+            ("GROUND", "before manifest"),
+            ("PROTOCOL", "after event"),
+            ("PREFLIGHT", "before event"),
+            ("PREFLIGHT", "after event"),
+            ("IDEATE", "before event"),
+            ("DISCOVER", "before event"),
+            ("DISCOVER", "after event"),
+        )
+        for state, point in cuts:
+            with self.subTest(state=state, point=point):
+                self.interrupt(run_id, state, point)
+                self.assertEqual(self.manifest(run_id)["current_state"], state)
+                pending = self.assert_pending(run_id)
+                self.assertEqual(
+                    bool(pending["unprojected_events"]),
+                    point not in {"first artifact", "before event"},
+                )
+        # The next owner, the resource-charged pilot, accepts the history.
+        with kill("CONFIRM", "first artifact"), self.assertRaises(_Killed):
+            self.fresh("resume", run_id).resume(run_id)
+        manifest = self.manifest(run_id)
+        self.assertEqual(manifest["current_state"], "CONFIRM")
+        self.assertEqual(
+            [item["kind"] for item in self.recoveries(run_id)],
+            [
+                "UNRECORDED_STAGE_EVIDENCE_REDERIVED",
+                "COMMITTED_EVENT_ROLLED_FORWARD",
+                "COMMITTED_EVENT_ROLLED_FORWARD",
+                "COMMITTED_EVENT_ROLLED_FORWARD",
+                "COMMITTED_EVENT_ROLLED_FORWARD",
+                "UNRECORDED_STAGE_EVIDENCE_REDERIVED",
+                "COMMITTED_EVENT_ROLLED_FORWARD",
+                "UNRECORDED_STAGE_EVIDENCE_REDERIVED",
+                "UNRECORDED_STAGE_EVIDENCE_REDERIVED",
+                "COMMITTED_EVENT_ROLLED_FORWARD",
+            ],
+        )
+
+    def test_late_stages_reach_the_verified_package(self) -> None:
+        run_id = self.fresh("demo").start()["run_id"]
+        for state, point in (
+            ("CONFIRM", "after event"),
+            ("CLAIMS", "first artifact"),
+            ("CLAIMS", "after event"),
+            ("WRITE", "before event"),
+            ("WRITE", "before manifest"),
+            ("AUDIT", "before rubric event"),
+            ("AUDIT", "after rubric event"),
+            ("AUDIT", "before event"),
+            ("AUDIT", "after event"),
+            ("RELEASE", "after event"),
+        ):
+            with self.subTest(state=state, point=point):
+                self.interrupt(run_id, state, point)
+                self.assert_pending(run_id)
+        result = self.fresh("resume", run_id).resume(run_id)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["terminal_state"], "READY_FOR_HUMAN_REVIEW")
+        self.assertEqual(self.orchestrator.verify(run_id)["status"], "PASS")
+        package = self.orchestrator.package(run_id)
+        self.assertIsNotNone(package["envelope_sha256"])
+        self.assertGreaterEqual(len(self.recoveries(run_id)), 7)
+
+    def test_interrupted_recovery_and_torn_append_are_recovered_once(self) -> None:
+        run_id = self.orchestrator.start()["run_id"]
+        self.interrupt(run_id, "CALIBRATE", "after event")
+        self.interrupt(run_id, "CALIBRATE", "after recovery event")
+        self.assertEqual(len(self.assert_pending(run_id)["unprojected_events"]), 2)
+        self.interrupt(run_id, "CHARTER", "torn event")
+        self.interrupt(run_id, "GROUND", "before event")
+        receipts = self.recoveries(run_id)
+        self.assertEqual(
+            [item["kind"] for item in receipts],
+            [
+                "COMMITTED_EVENT_ROLLED_FORWARD",
+                "UNRECORDED_STAGE_EVIDENCE_REDERIVED",
+            ],
+        )
+        self.assertEqual(receipts[0]["event_id"], "event-0002")
+        self.assertEqual(
+            [item["logical_type"] for item in receipts[1]["artifacts"]],
+            ["research_charter"],
+        )
+        self.assert_pending(run_id)
+
+    def test_terminal_edges_are_completed_without_a_successor(self) -> None:
+        brief = Path("reports/brief.md")
+        (self.root / "reports").mkdir(exist_ok=True)
+        (self.root / brief).write_text("Synthetic brief.\n", encoding="utf-8")
+        for point in ("before event", "after event"):
+            with self.subTest(point=point):
+                run_id = self.orchestrator.start(brief=brief)["run_id"]
+                self.interrupt(run_id, "CHARTER", point)
+                self.assert_pending(run_id)
+                result = self.fresh("resume", run_id).resume(run_id)
+                self.assertEqual(result["terminal_state"], "BLOCKED_EXTERNAL")
+                self.assertEqual(
+                    self.orchestrator.verify(run_id)["status"], "PASS"
+                )
+                self.assertEqual(
+                    self.events(run_id)[-1].requested_state_after.value,
+                    "BLOCKED_EXTERNAL",
+                )
+
+    def test_consumed_holdout_is_never_replayed_or_reinterpreted(self) -> None:
+        for point, expected in (
+            ("after event", "NEGATIVE_RESULT"),
+            ("before event", "STOP_SCIENTIFIC_INVALIDITY"),
+        ):
+            with self.subTest(point=point):
+                run_id = self.orchestrator.start(synthetic_scenario="null")["run_id"]
+                self.interrupt(run_id, "CONFIRM", point)
+                if point == "after event":
+                    self.assert_pending(run_id)
+                else:
+                    self.assertEqual(self.status_name(run_id), "NEW_STUDY_REQUIRED")
+                result = self.fresh("resume", run_id).resume(run_id)
+                self.assertEqual(result["terminal_state"], expected)
+                self.assertEqual(self.recoveries(run_id), [])
+
+    def tampered(self, point: str, change) -> None:
+        """An otherwise recoverable interruption plus one foreign change."""
+
+        run_id = self.orchestrator.start()["run_id"]
+        self.advance_to(run_id, "CHARTER")
+        self.interrupt(run_id, "CHARTER", point)
+        self.assert_pending(run_id)
+        change(run_id)
+        self.assert_security_stop(run_id)
+        self.assertEqual(self.recoveries(run_id), [])
+
+    def test_altered_manifest_still_stops_security(self) -> None:
+        def alter(field, value):
+            def change(run_id):
+                path = self.root / "runs" / run_id / "manifest.json"
+                manifest = json.loads(path.read_text("utf-8"))
+                manifest[field] = value
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            return change
+
+        self.tampered("before event", alter("synthetic_scenario", "null"))
+        self.tampered("before event", alter("created_at", "2020-01-01T00:00:00Z"))
+
+    def test_altered_manifest_never_adopts_a_committed_event(self) -> None:
+        run_id = self.orchestrator.start()["run_id"]
+        self.interrupt(run_id, "CALIBRATE", "after event")
+        self.assert_pending(run_id)
+        path = self.root / "runs" / run_id / "manifest.json"
+        original = path.read_text("utf-8")
+        ledger = (self.root / "runs" / run_id / "events.jsonl").read_bytes()
+        for field, value in (
+            ("synthetic_scenario", "null"),
+            ("created_at", "2020-01-01T00:00:00Z"),
+            ("ledger_head_hash", "0" * 64),
+            ("code_fingerprint", "0" * 64),
+        ):
+            with self.subTest(field=field):
+                manifest = json.loads(original)
+                manifest[field] = value
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                self.assertNotEqual(
+                    self.status_name(run_id), "INTERRUPTED_TRANSITION_PENDING"
+                )
+                self.assertEqual(
+                    (self.root / "runs" / run_id / "events.jsonl").read_bytes(),
+                    ledger,
+                )
+        self.assert_security_stop(run_id)
+
+    def test_altered_artifact_bytes_still_stop_security(self) -> None:
+        for point in ("before event", "after event"):
+            with self.subTest(point=point):
+                run_id = self.orchestrator.start()["run_id"]
+                self.advance_to(run_id, "CHARTER")
+                self.interrupt(run_id, "CHARTER", point)
+                self.assert_pending(run_id)
+                registry = ArtifactRegistry(
+                    self.root, Path("runs") / run_id / "registry"
+                )
+                record = next(
+                    item
+                    for item in registry.list_records()
+                    if item.logical_type == "research_charter"
+                )
+                path = self.root / record.path
+                path.chmod(0o600)
+                path.write_bytes(
+                    path.read_bytes().replace(b"demonstration", b"publication!!")
+                )
+                ledger = self.events(run_id)
+                status = self.fresh("status", run_id).status(run_id)
+                self.assertEqual(status["status"], "STOP_SECURITY")
+                self.assertIs(status["resumable"], False)
+                if point == "before event":
+                    # A corrupt registry cannot publish even its stop report.
+                    with self.assertRaises(ArtifactCollisionError):
+                        self.fresh("resume", run_id).resume(run_id)
+                else:
+                    result = self.fresh("resume", run_id).resume(run_id)
+                    self.assertEqual(result["status"], "STOP_SECURITY")
+                    self.assertIs(result["resumable"], False)
+                self.assertEqual(self.events(run_id), ledger)
+
+    def test_unexpected_extra_event_still_stops_security(self) -> None:
+        def change(run_id):
+            manifest = self.manifest(run_id)
+            EventLedger(self.root, Path("runs") / run_id / "events.jsonl").record(
+                run_id=run_id,
+                event_id=f"event-{manifest['event_count'] + 1:04d}",
+                timestamp="2026-01-01T00:00:00Z",
+                actor_role=Role.ORCHESTRATOR,
+                state_before="CHARTER",
+                requested_state_after="CHARTER",
+                artifact_hashes=(),
+                code_version=manifest["code_fingerprint"],
+                configuration_hash=manifest["configuration_sha256"],
+                dataset_identifiers=manifest["fixture_identifiers"],
+                random_seeds=manifest["random_seeds"],
+                reason="unexpected event",
+                event_type="CHECKPOINT",
+                metadata={"schema_version": "1.0"},
+            )
+
+        self.tampered("before event", change)
+
+    def test_foreign_records_still_stop_security(self) -> None:
+        def put(logical_type, **changes):
+            def change(run_id):
+                manifest = self.manifest(run_id)
+                ArtifactRegistry(
+                    self.root, Path("runs") / run_id / "registry"
+                ).put_bytes(
+                    b'{"foreign":true}\n',
+                    **{
+                        "logical_type": logical_type,
+                        "origin": "Scientist-One built-in offline workflow",
+                        "creator_role": Role.PROBLEM_INVESTIGATOR,
+                        "creation_command": self.orchestrator.command_context,
+                        "schema_version": "1.0",
+                        "mime_type": "application/json",
+                        "created_at": manifest["created_at"],
+                        **changes,
+                    },
+                )
+
+            return change
+
+        self.tampered("before event", put("frozen_protocol"))
+        self.tampered("before event", put("research_charter", origin="elsewhere"))
+
+    def test_plausible_foreign_record_is_refused_by_rederivation(self) -> None:
+        run_id = self.orchestrator.start()["run_id"]
+        self.advance_to(run_id, "GROUND")
+        ArtifactRegistry(self.root, Path("runs") / run_id / "registry").put_bytes(
+            b'{"foreign":true}\n',
+            logical_type="evidence_inventory",
+            origin="Scientist-One built-in offline workflow",
+            creator_role=Role.EVIDENCE_CURATOR,
+            creation_command=self.orchestrator.command_context,
+            mime_type="application/json",
+            created_at=self.manifest(run_id)["created_at"],
+        )
+        result = self.fresh("resume", run_id).resume(run_id)
+        self.assertEqual(result["current_state"], "STOP_SECURITY")
+        self.assertEqual(self.recoveries(run_id), [])
 
 
 if __name__ == "__main__":

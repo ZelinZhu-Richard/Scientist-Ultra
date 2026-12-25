@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+import copy
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from functools import wraps
 import hashlib
@@ -37,6 +38,7 @@ from .claims import (
     artifact_registry_resolver,
 )
 from .device import DeviceManager, HardwareProfiler
+from .errors import FrozenArtifactError
 from .external import (
     EGRESS_ATTEMPT_SCHEMA,
     EGRESS_BUDGET_SCHEMA,
@@ -165,6 +167,38 @@ _TRANSIENT_PAUSE_REASONS = frozenset({
     "SEVERE_MEMORY_PRESSURE",
     "SEVERE_THERMAL_PRESSURE",
 })
+_INTERRUPTED_RECOVERY_KEY = "interrupted_transition_recovery"
+_INTERRUPTED_RECOVERY_SCHEMA = "interrupted-transition-recovery/v1"
+_INTERRUPTED_RECOVERY_REASON = (
+    "committed event of an interrupted step rolled forward after full verification"
+)
+# Stages whose evidence is re-derived byte for byte by their own handler.  The
+# resource-charged stages keep their existing owners; RELEASE evidence binds a
+# time-dependent archive and is not re-derivable.
+_INTERRUPTED_REDERIVED_STAGES = frozenset({
+    "CALIBRATE", "CHARTER", "GROUND", "PROTOCOL", "PREFLIGHT", "IDEATE",
+    "DISCOVER", "CLAIMS", "WRITE", "AUDIT",
+})
+_RUBRIC_ADMISSION_REASON = (
+    "freeze exact paper-readiness rubric before R-check authority"
+)
+# Evidence a stage freezes besides what its own contract requires.
+_INTERRUPTED_AUXILIARY_EVIDENCE = {
+    "CLAIMS": frozenset({"results_table", "results_figure"}),
+    "AUDIT": frozenset({"reproduction_manifest", "reproduction_result"}),
+}
+_INTERRUPTED_MIRROR_SUFFIXES = {
+    "application/json": ".json",
+    "image/svg+xml": ".svg",
+    "text/csv": ".csv",
+    "text/markdown": ".md",
+}
+_PREFLIGHT_REPORT_FIELDS = {
+    "schema_version", "status", "offline", "network_probe_performed",
+    "hardware_profile", "device_selection", "resource_decision",
+    "resource_config_sha256", "resource_controller_config_sha256",
+    "configuration_inventory_aggregate_sha256", "external_integrations",
+}
 _PILOT_FAILURE_SCHEMA = "pilot-call-failure/v1"
 _PILOT_FAILURE_REASON = "owned pilot callable raised; retained outputs are incomplete"
 _PILOT_FAILURE_FIELDS = {
@@ -194,6 +228,9 @@ _RESOURCE_RUNTIME_WALL_BUDGET_OBSERVATION_COMMAND = (
     "observe-run-wall-budget",
 )
 _BUILTIN_OFFLINE_ARTIFACT_ORIGIN = "Scientist-One built-in offline workflow"
+_BUILTIN_GENERATED_ARTIFACT_ORIGIN = (
+    "generated from machine-readable verified artifacts"
+)
 _LEGACY_RESOURCE_RUNTIME_STAGE_SEQUENCES = frozenset(
     {
         ("resource_runtime_initial",),
@@ -269,6 +306,10 @@ class OrchestrationError(RuntimeError):
 
 class _ResourceAdmissionBlocked(OrchestrationError):
     """A complete sticky operational refusal, never scientific authority."""
+
+
+class _InterruptedEvidenceMismatch(OrchestrationError):
+    """Unrecorded evidence differs from what the interrupted stage produces."""
 
 
 class _PreflightPaused(OrchestrationError):
@@ -2262,6 +2303,8 @@ class ScientistOneOrchestrator:
         self.command_context: tuple[str, ...] = (
             "python3", "-I", "-S", "-B", "scripts/scientist_one_cli.py", "internal"
         )
+        # Recognized interrupted evidence, only while one resume() handles it.
+        self._interrupted_evidence: dict[str, Any] | None = None
 
     def set_command_context(self, argv: Sequence[str]) -> None:
         if not argv or any(not isinstance(item, str) or not item or "\x00" in item for item in argv):
@@ -6168,12 +6211,13 @@ class ScientistOneOrchestrator:
             )
         except PathSecurityError as exc:
             raise OrchestrationError("immutable artifact publication failed") from exc
+        command = self._producing_command(manifest, logical_type, digest)
         registry_record = self._registry(str(manifest["run_id"])).put_bytes(
             data,
             logical_type=logical_type,
-            origin="Scientist-One built-in offline workflow",
+            origin=_BUILTIN_OFFLINE_ARTIFACT_ORIGIN,
             creator_role=Role(creator),
-            creation_command=self.command_context,
+            creation_command=command,
             parent_artifacts=parents,
             schema_version=SCHEMA_VERSION,
             mime_type="application/json",
@@ -6188,9 +6232,9 @@ class ScientistOneOrchestrator:
             "size": len(data),
             "schema_version": SCHEMA_VERSION,
             "mime_type": "application/json",
-            "origin": "Scientist-One built-in offline workflow",
+            "origin": _BUILTIN_OFFLINE_ARTIFACT_ORIGIN,
             "creator_role": creator,
-            "creation_command": list(self.command_context),
+            "creation_command": list(command),
             "parent_artifacts": list(parents),
             "validation_result": "PASS",
             "frozen": True,
@@ -6281,12 +6325,13 @@ class ScientistOneOrchestrator:
             )
         except PathSecurityError as exc:
             raise OrchestrationError("immutable file artifact publication failed") from exc
+        command = self._producing_command(manifest, logical_type, digest)
         registry_record = self._registry(str(manifest["run_id"])).put_bytes(
             data,
             logical_type=logical_type,
-            origin="generated from machine-readable verified artifacts",
+            origin=_BUILTIN_GENERATED_ARTIFACT_ORIGIN,
             creator_role=Role(creator),
-            creation_command=self.command_context,
+            creation_command=command,
             parent_artifacts=parents,
             schema_version=SCHEMA_VERSION,
             mime_type=mime_type,
@@ -6301,9 +6346,9 @@ class ScientistOneOrchestrator:
             "size": len(data),
             "schema_version": SCHEMA_VERSION,
             "mime_type": mime_type,
-            "origin": "generated from machine-readable verified artifacts",
+            "origin": _BUILTIN_GENERATED_ARTIFACT_ORIGIN,
             "creator_role": creator,
-            "creation_command": list(self.command_context),
+            "creation_command": list(command),
             "parent_artifacts": list(parents),
             "validation_result": "PASS",
             "frozen": True,
@@ -6426,6 +6471,11 @@ class ScientistOneOrchestrator:
                     + ", ".join(sorted(overlap))
                 )
             event_metadata.update(metadata)
+        interrupted = self._active_interruption(str(manifest["run_id"]))
+        if interrupted is not None and typed_before != after:
+            event_metadata[_INTERRUPTED_RECOVERY_KEY] = (
+                self._interrupted_evidence_receipt(manifest, interrupted)
+            )
         event = ledger.record(
             run_id=str(manifest["run_id"]),
             event_id=f"event-{int(manifest['event_count']) + 1:04d}",
@@ -6445,7 +6495,516 @@ class ScientistOneOrchestrator:
         )
         manifest["event_count"] = int(manifest["event_count"]) + 1
         manifest["ledger_head_hash"] = event.event_hash
+        if interrupted is not None and typed_before != after:
+            self._interrupted_evidence = None
         return str(event.event_id)
+
+    def _active_interruption(self, run_id: str) -> dict[str, Any] | None:
+        interrupted = self._interrupted_evidence
+        if interrupted is None or interrupted["run_id"] != run_id:
+            return None
+        return interrupted
+
+    def _producing_command(
+        self, manifest: Mapping[str, Any], logical_type: str, digest: str
+    ) -> tuple[str, ...]:
+        """Keep the original command of evidence an interrupted process froze.
+
+        The registry still compares every other provenance field, so a record
+        that this stage would not have produced is refused, not adopted.
+        """
+
+        interrupted = self._active_interruption(str(manifest["run_id"]))
+        if interrupted is None:
+            return self.command_context
+        record = interrupted["records"].get(digest)
+        if record is not None:
+            return tuple(record.creation_command)
+        if any(
+            other.logical_type == logical_type
+            for other in interrupted["records"].values()
+        ):
+            raise _InterruptedEvidenceMismatch(
+                f"re-derived {logical_type} differs from its unrecorded evidence"
+            )
+        return self.command_context
+
+    @staticmethod
+    def _interrupted_evidence_receipt(
+        manifest: Mapping[str, Any], interrupted: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Describe the adopted evidence; all of it must be bound by now."""
+
+        bound = {
+            value["registry_record_hash"] for value in manifest["artifacts"].values()
+        }
+        records = sorted(
+            interrupted["records"].values(),
+            key=lambda item: (item.logical_type, item.sha256),
+        )
+        foreign = [item.logical_type for item in records if item.record_hash not in bound]
+        if foreign:
+            raise _InterruptedEvidenceMismatch(
+                "unrecorded evidence was not produced by its stage: "
+                + ", ".join(foreign)
+            )
+        return {
+            "schema_version": _INTERRUPTED_RECOVERY_SCHEMA,
+            "kind": "UNRECORDED_STAGE_EVIDENCE_REDERIVED",
+            "source_state": manifest["current_state"],
+            "artifacts": [
+                {
+                    "logical_type": item.logical_type,
+                    "sha256": item.sha256,
+                    "registry_record_hash": item.record_hash,
+                }
+                for item in records
+            ],
+        }
+
+    @staticmethod
+    def _committed_event_receipt(
+        manifest: Mapping[str, Any], event: LedgerEvent
+    ) -> dict[str, Any]:
+        return {
+            "schema_version": _INTERRUPTED_RECOVERY_SCHEMA,
+            "kind": "COMMITTED_EVENT_ROLLED_FORWARD",
+            "event_id": event.event_id,
+            "event_hash": event.event_hash,
+            "saved_event_count": manifest["event_count"],
+            "saved_ledger_head_hash": manifest["ledger_head_hash"],
+        }
+
+    def _interrupted_transition(
+        self, manifest: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Recognize, read-only, a step that stopped before its manifest save.
+
+        Anything that is not exactly one of the known shapes, including any
+        invalid input, yields None and keeps its existing refusal.
+        """
+
+        try:
+            return self._classify_interrupted_transition(manifest)
+        except Exception:
+            return None
+
+    def _interrupted_append(self, manifest: Mapping[str, Any]) -> bool:
+        if manifest.get("current_state") in {"CANDIDATE", *TERMINAL_STATES}:
+            return False
+        path = Path("runs") / str(manifest["run_id"]) / "events.jsonl"
+        try:
+            return EventLedger(self.root, path).validate().recoverable_truncated_tail
+        except Exception:
+            return False
+
+    def _classify_interrupted_transition(
+        self, manifest: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        run_id = str(manifest["run_id"])
+        state = manifest.get("current_state")
+        if (
+            state not in MACRO_STATES
+            or state == "CANDIDATE"
+            or manifest.get("terminal_state") is not None
+            or manifest.get("pending_terminal") is not None
+        ):
+            return None
+        count = manifest["event_count"]
+        if type(count) is not int or count < 1:
+            return None
+        ledger = EventLedger(
+            self.root, Path("runs") / run_id / "events.jsonl"
+        ).validate()
+        if (
+            not ledger.valid
+            or len(ledger.events) < count
+            or ledger.events[count - 1].event_hash != manifest["ledger_head_hash"]
+        ):
+            return None
+        events = tuple(ledger.events[count:])
+        known = {value["sha256"] for value in manifest["artifacts"].values()}
+        if not events:
+            # Without a committed event the stage must run again, which is safe
+            # only where it reproduces its evidence; custody and resource
+            # charges are never replayed.
+            if state not in _INTERRUPTED_REDERIVED_STAGES:
+                return None
+            metadata = self._run_dir(run_id) / "registry" / "metadata"
+            if {entry.stem for entry in metadata.glob("*/*.json")} == known:
+                return None
+        registry = self._registry(run_id).verify_all()
+        if not registry.valid:
+            return None
+        records = {
+            record.sha256: record
+            for record in registry.records
+            if record.sha256 not in known
+        }
+        if any(
+            not self._expected_unrecorded_evidence(manifest, record)
+            for record in records.values()
+        ):
+            return None
+        if self._external_checkpoint_conflict_report(manifest) is not None:
+            return None
+        projected: dict[str, Any] | None = copy.deepcopy(dict(manifest))
+        if events:
+            projected = self._project_interrupted_events(projected, events, records)
+            if projected is None:
+                return None
+            verification = self._verify_run(run_id, projected, package_pending=True)
+        else:
+            verification = self._verify_run(run_id, projected, unrecorded=records)
+        if verification["status"] != "PASS":
+            return None
+        return {
+            "run_id": run_id,
+            "records": records,
+            "events": events,
+            "projected": projected,
+        }
+
+    def _expected_unrecorded_evidence(
+        self, manifest: Mapping[str, Any], record: ArtifactRecord
+    ) -> bool:
+        """Limit unrecorded evidence to what the current stage can produce."""
+
+        state = str(manifest["current_state"])
+        name = record.logical_type
+        if state == "AUDIT" and name in {
+            "paper_readiness_rubric",
+            "r_check_authority",
+            "r_check_authority_bundle",
+        }:
+            # These registrars own their provenance; the stage re-registers
+            # each one and binds it by record hash.
+            return True
+        if (
+            name != "terminal_report"
+            and name not in TRANSITION_CONTRACTS[state].required_artifact_types
+            and name not in _INTERRUPTED_AUXILIARY_EVIDENCE.get(state, ())
+            and not (
+                state == "CLAIMS"
+                and name.startswith(("claim_evidence.", "claim_support_receipt."))
+            )
+        ):
+            return False
+        return (
+            record.origin
+            in {_BUILTIN_OFFLINE_ARTIFACT_ORIGIN, _BUILTIN_GENERATED_ARTIFACT_ORIGIN}
+            and record.created_at == manifest["created_at"]
+            and _supported_builtin_resource_command(
+                record.creation_command, run_id=str(manifest["run_id"])
+            )
+        )
+
+    def _bind_unrecorded_evidence(
+        self, manifest: dict[str, Any], record: ArtifactRecord
+    ) -> None:
+        name = record.logical_type
+        if name in {"paper_readiness_rubric", "r_check_authority_bundle"}:
+            self._bind_registered_control_artifact(manifest, name, record)
+            return
+        if name == "r_check_authority":
+            value = safe_json_loads(
+                self._registry(str(manifest["run_id"])).get_bytes(record.sha256)
+            )
+            self._bind_registered_control_artifact(
+                manifest, f"{name}.{value['r_check']}.{value['evaluator_class']}", record
+            )
+            return
+        if name in manifest["artifacts"]:
+            raise OrchestrationError("unrecorded evidence repeats a frozen logical type")
+        binding = self._pilot_binding(
+            record,
+            str(manifest["run_id"]),
+            stage=str(manifest["current_state"]).lower(),
+        )
+        suffix = _INTERRUPTED_MIRROR_SUFFIXES[record.mime_type]
+        binding["path"] = Path(binding["path"]).with_suffix(suffix).as_posix()
+        manifest["artifacts"][name] = binding
+
+    def _project_interrupted_events(
+        self,
+        manifest: dict[str, Any],
+        events: Sequence[LedgerEvent],
+        records: Mapping[str, ArtifactRecord],
+    ) -> dict[str, Any] | None:
+        """Rebuild the projection the interrupted process was about to save.
+
+        The caller still verifies the complete projection against the ledger,
+        the registry and every external authority before it is used.
+        """
+
+        event = events[0]
+        source = str(manifest["current_state"])
+        saved = {
+            "event_count": manifest["event_count"],
+            "ledger_head_hash": manifest["ledger_head_hash"],
+        }
+        if len(events) > 2 or any(
+            item.event_id != f"event-{saved['event_count'] + 1 + index:04d}"
+            for index, item in enumerate(events)
+        ):
+            return None
+        for record in records.values():
+            self._bind_unrecorded_evidence(manifest, record)
+        if event.requested_state_after.value == source:
+            rubric = next(iter(records.values()), None)
+            if (
+                source != "AUDIT"
+                or rubric is None
+                or len(records) != 1
+                or rubric.logical_type != "paper_readiness_rubric"
+                or event.event_type != "CHECKPOINT"
+                or event.actor_role is not Role.PROTOCOL_DESIGNER
+                or event.reason != _RUBRIC_ADMISSION_REASON
+                or event.evaluator_outputs
+                or tuple(event.artifact_hashes) != (rubric.sha256,)
+                or thaw_json(event.metadata) != self._rubric_admission_metadata(rubric)
+            ):
+                return None
+        elif not self._project_interrupted_edge(manifest, event, records):
+            return None
+        manifest["event_count"] = saved["event_count"] + len(events)
+        manifest["ledger_head_hash"] = events[-1].event_hash
+        if len(events) == 2:
+            recovery = events[1]
+            state = event.requested_state_after
+            if (
+                manifest["terminal_state"] is not None
+                or recovery.event_type != "CHECKPOINT"
+                or recovery.actor_role is not Role.ORCHESTRATOR
+                or recovery.state_before is not state
+                or recovery.requested_state_after is not state
+                or recovery.reason != _INTERRUPTED_RECOVERY_REASON
+                or recovery.evaluator_outputs
+                or recovery.artifact_hashes
+                or thaw_json(recovery.metadata)
+                != {
+                    "schema_version": SCHEMA_VERSION,
+                    "initialization": False,
+                    "evaluator_keys": [],
+                    "artifact_types": [],
+                    "artifact_record_hashes": [],
+                    "artifact_descriptors": [],
+                    _INTERRUPTED_RECOVERY_KEY: self._committed_event_receipt(
+                        saved, event
+                    ),
+                }
+            ):
+                return None
+        return manifest
+
+    def _project_interrupted_edge(
+        self,
+        manifest: dict[str, Any],
+        event: LedgerEvent,
+        records: Mapping[str, ArtifactRecord],
+    ) -> bool:
+        source = str(manifest["current_state"])
+        destination = event.requested_state_after.value
+        terminal = destination in TERMINAL_STATES
+        closing = terminal and destination != "READY_FOR_HUMAN_REVIEW"
+        contract = next(
+            (
+                item
+                for item in default_transition_contracts()
+                if item.source.value == source
+                and item.destination.value == destination
+            ),
+            None,
+        )
+        if contract is None:
+            return False
+        names = sorted(contract.required_artifact_types)
+        classes = sorted(contract.required_evaluators, key=lambda item: item.value)
+        keys = [
+            _terminal_evaluation_key(source, destination, item)
+            if closing
+            else _evaluation_key(source, item)
+            for item in classes
+        ]
+        metadata = thaw_json(event.metadata)
+        receipt = metadata.get("transition_receipt")
+        expected_keys = {
+            "schema_version", "initialization", "evaluator_keys", "artifact_types",
+            "artifact_record_hashes", "artifact_descriptors", "transition_receipt",
+        }
+        adopted = metadata.get(_INTERRUPTED_RECOVERY_KEY)
+        if adopted is not None:
+            # This step had itself continued an earlier interruption.
+            expected_keys.add(_INTERRUPTED_RECOVERY_KEY)
+            earlier = {
+                item["sha256"]: records[item["sha256"]]
+                for item in adopted["artifacts"]
+            }
+            if not earlier or adopted != self._interrupted_evidence_receipt(
+                manifest, {"records": earlier}
+            ):
+                return False
+        if closing:
+            report = self._json_artifact_payload(manifest, "terminal_report")
+            reason = report.get("reason")
+            if (
+                report.get("source_state") != source
+                or report.get("terminal_state") != destination
+                or report.get("run_id") != manifest["run_id"]
+            ):
+                return False
+        else:
+            reason = f"typed {source}->{destination} contract satisfied"
+        if (
+            set(metadata) != expected_keys
+            or metadata["schema_version"] != SCHEMA_VERSION
+            or metadata["initialization"] is not False
+            or metadata["artifact_types"] != names
+            or metadata["evaluator_keys"] != keys
+            or len(event.evaluator_outputs) != len(keys)
+            or event.state_before.value != source
+            or event.actor_role is not Role.ORCHESTRATOR
+            or event.reason != reason
+            or event.event_type
+            != ("SECURITY_STOP" if destination == "STOP_SECURITY" else "TRANSITION")
+        ):
+            return False
+        for key, output in zip(keys, thaw_json(event.evaluator_outputs), strict=True):
+            if manifest["evaluator_decisions"].setdefault(key, output) != output:
+                return False
+        manifest["typed_transition_receipts"].append(receipt)
+        manifest["completed_transitions"].append(f"{source}->{destination}")
+        manifest["current_state"] = destination
+        if terminal:
+            manifest["terminal_state"] = destination
+            manifest["outcome"] = destination if closing else "COMPLETE_DEMO_ONLY"
+        # Projection-only fields that the stage derives from its own evidence.
+        added = {record.logical_type for record in records.values()}
+        if "frozen_protocol" in added:
+            study = _synthetic_study(str(manifest["run_id"]))
+            protocol = self._json_artifact_payload(manifest, "frozen_protocol")
+            if protocol.get("protocol_sha256") != study.protocol_hash:
+                return False
+            manifest["protocol_hash"] = study.protocol_hash
+        if "reproduction_report" in added:
+            manifest["reproduction"] = self._json_artifact_payload(
+                manifest, "reproduction_report"
+            )
+        if "audit_report" in added:
+            checks = self._json_artifact_payload(manifest, "audit_report")[
+                "scientific_checks"
+            ]
+            manifest["r_checks"] = {
+                key: value["status"] for key, value in checks.items()
+            }
+        if "release_candidate" in added:
+            manifest["package"] = self._json_artifact_payload(
+                manifest, "release_candidate"
+            )
+        return True
+
+    def _interrupted_transition_status(
+        self, manifest: Mapping[str, Any], interrupted: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        run_id = str(manifest["run_id"])
+        return {
+            "status": "INTERRUPTED_TRANSITION_PENDING",
+            "run_id": run_id,
+            "current_state": manifest["current_state"],
+            "terminal_state": None,
+            "outcome": manifest["outcome"],
+            "mode": manifest["mode"],
+            "artifact_count": len(manifest["artifacts"]),
+            "event_count": manifest["event_count"],
+            "resumable": True,
+            "safe_resume_command": [
+                "python3", "-I", "-S", "-B",
+                "scripts/scientist_one_cli.py", "resume", run_id,
+            ],
+            "persisted": False,
+            "interrupted_transition": {
+                "unrecorded_artifacts": sorted(
+                    record.logical_type for record in interrupted["records"].values()
+                ),
+                "unprojected_events": [
+                    event.event_id for event in interrupted["events"]
+                ],
+            },
+        }
+
+    def _roll_forward_interrupted_transition(
+        self, manifest: Mapping[str, Any], interrupted: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Save the fully verified projection of an already committed event."""
+
+        projected = interrupted["projected"]
+        events = interrupted["events"]
+        # A terminal event has no successor, so a rolled forward terminal edge
+        # is visible only as the missing local save, never as a new event.
+        if projected["terminal_state"] is None and len(events) == 1:
+            state = projected["current_state"]
+            self._append_event(
+                projected,
+                state,
+                state,
+                _INTERRUPTED_RECOVERY_REASON,
+                (),
+                (),
+                event_type="CHECKPOINT",
+                metadata={
+                    _INTERRUPTED_RECOVERY_KEY: self._committed_event_receipt(
+                        manifest, events[0]
+                    )
+                },
+            )
+        self._checkpoint(projected)
+        if projected["terminal_state"] == "READY_FOR_HUMAN_REVIEW":
+            self._finalize_package_envelope(projected)
+        return projected
+
+    def _interrupted_preflight_report(
+        self, manifest: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Reuse the one observation an interrupted PREFLIGHT already froze.
+
+        Hardware and load cannot be observed twice with identical bytes. Work
+        is still admitted later by its own live resource decision.
+        """
+
+        interrupted = self._active_interruption(str(manifest["run_id"]))
+        found = [
+            record
+            for record in (interrupted["records"].values() if interrupted else ())
+            if record.logical_type == "preflight_report"
+        ]
+        if not found:
+            return None
+        if len(found) != 1:
+            raise _InterruptedEvidenceMismatch("preflight evidence is ambiguous")
+        payload = safe_json_loads(
+            self._registry(str(manifest["run_id"])).get_bytes(found[0].sha256)
+        )
+        decision = payload.get("resource_decision") if isinstance(payload, dict) else None
+        action = decision.get("action") if isinstance(decision, dict) else None
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != _PREFLIGHT_REPORT_FIELDS
+            or payload["schema_version"] != SCHEMA_VERSION
+            or payload["offline"] is not True
+            or payload["network_probe_performed"] is not False
+            or payload["external_integrations"] != "INTERFACES_AND_FIXTURES_ONLY"
+            or not isinstance(decision, dict)
+            or not isinstance(decision.get("reasons"), list)
+            or payload["status"]
+            != (
+                "PASS"
+                if action in {"CONTINUE", "CHECKPOINT"}
+                and decision.get("accept_new_work") is True
+                else action
+            )
+        ):
+            raise _InterruptedEvidenceMismatch("preflight evidence is malformed")
+        return payload
 
     def _checkpoint(self, manifest: dict[str, Any]) -> None:
         payload = {
@@ -9409,6 +9968,9 @@ class ScientistOneOrchestrator:
                     )
                 return self._vnext_fixture_status(run_id, operation)
             manifest = self.load_manifest(run_id)
+            interrupted = self._interrupted_transition(manifest)
+            if interrupted is not None:
+                return self._interrupted_transition_status(manifest, interrupted)
             self._assert_no_newer_external_checkpoint(manifest)
             pilot_disposition = self._pilot_operation_disposition(manifest)
             if pilot_disposition is not None:
@@ -9830,7 +10392,9 @@ class ScientistOneOrchestrator:
         self._evaluate(manifest, "E2:PROTOCOL", EvaluatorClass.E2, Role.SCIENTIFIC_REVIEWER, ("frozen_protocol",), (RCheck.R1,), producer=Role.PROTOCOL_DESIGNER)
 
     def _handler_preflight(self, manifest: dict[str, Any]) -> None:
-        payload = self.preflight()
+        payload = self._interrupted_preflight_report(manifest)
+        if payload is None:
+            payload = self.preflight()
         frozen_configuration = self._json_artifact_payload(
             manifest, "frozen_configuration_inventory"
         )
@@ -10854,6 +11418,23 @@ class ScientistOneOrchestrator:
                 )
             return self._verify_vnext_fixture(run_id, operation)
         manifest = self.load_manifest(run_id)
+        interrupted = self._active_interruption(run_id)
+        if interrupted is None:
+            return self._verify_run(run_id, manifest)
+        # Only resume() reaches this: the base run is verified without the
+        # separately recognized evidence, which its own stage must re-derive.
+        return self._verify_run(
+            run_id, manifest, unrecorded=interrupted["records"]
+        )
+
+    def _verify_run(
+        self,
+        run_id: str,
+        manifest: dict[str, Any],
+        *,
+        unrecorded: Mapping[str, ArtifactRecord] | None = None,
+        package_pending: bool = False,
+    ) -> dict[str, Any]:
         external_checkpoint_valid = True
         try:
             self._assert_no_newer_external_checkpoint(manifest)
@@ -10875,6 +11456,17 @@ class ScientistOneOrchestrator:
             resource_authority_history_valid = False
         artifacts = manager.validate_artifacts(list(manifest["artifacts"].values()))
         registry = self._registry(run_id).verify_all()
+        if unrecorded:
+            bound = {value["sha256"] for value in manifest["artifacts"].values()}
+            registry = replace(
+                registry,
+                records=tuple(
+                    record
+                    for record in registry.records
+                    if unrecorded.get(record.sha256) != record
+                    or record.sha256 in bound
+                ),
+            )
         recovery = self._recovery_report(manifest)
         contract_ok = manifest["current_state"] in MACRO_STATES or manifest["current_state"] in TERMINAL_STATES
         state_matches_ledger = recovery.derived_state == manifest.get("current_state")
@@ -11177,7 +11769,10 @@ class ScientistOneOrchestrator:
             # expected verified outcome rather than authorizing claims.
             custody_boundary_valid = True
         final_package_valid = True
-        if manifest.get("terminal_state") == "READY_FOR_HUMAN_REVIEW":
+        if (
+            manifest.get("terminal_state") == "READY_FOR_HUMAN_REVIEW"
+            and not package_pending
+        ):
             try:
                 checked_package = package_run(self.root, run_id).to_dict()
                 final_package_valid = checked_package == manifest.get("package")
@@ -11254,8 +11849,79 @@ class ScientistOneOrchestrator:
         }
         return result
 
+    def _admit_readiness_rubric(self, manifest: dict[str, Any]) -> bool:
+        """Freeze and ledger the rubric once; return whether it was new."""
+
+        run_id = str(manifest["run_id"])
+        if "paper_readiness_rubric" in manifest["artifacts"]:
+            return False
+        rubric_bytes = read_confined_bytes(
+            self.root,
+            "configs/paper_readiness_rubric.json",
+            reject_hardlinks=True,
+            max_bytes=1024 * 1024,
+        )
+        if rubric_bytes is None:
+            raise OrchestrationError("readiness rubric disappeared")
+        ledger = EventLedger(self.root, Path("runs") / run_id / "events.jsonl")
+        rubric_record = register_frozen_readiness_rubric(
+            self._registry(run_id), rubric_bytes
+        )
+        if any(
+            rubric_record.sha256 in event.artifact_hashes
+            for event in ledger.validate().events
+        ):
+            raise OrchestrationError(
+                "readiness rubric must have one exact ledger admission"
+            )
+        self._bind_registered_control_artifact(
+            manifest, "paper_readiness_rubric", rubric_record
+        )
+        rubric_event = ledger.record(
+            run_id=run_id,
+            event_id=f"event-{int(manifest['event_count']) + 1:04d}",
+            timestamp=_utc_now(),
+            actor_role=Role.PROTOCOL_DESIGNER,
+            state_before=MacroState.AUDIT,
+            requested_state_after=MacroState.AUDIT,
+            artifact_hashes=(rubric_record.sha256,),
+            code_version=str(manifest["code_fingerprint"]),
+            configuration_hash=str(manifest["configuration_sha256"]),
+            dataset_identifiers=manifest["fixture_identifiers"],
+            random_seeds=manifest["random_seeds"],
+            reason=_RUBRIC_ADMISSION_REASON,
+            event_type="CHECKPOINT",
+            metadata=self._rubric_admission_metadata(rubric_record),
+        )
+        manifest["event_count"] = int(manifest["event_count"]) + 1
+        manifest["ledger_head_hash"] = rubric_event.event_hash
+        self._save_manifest(manifest)
+        return True
+
+    @staticmethod
+    def _rubric_admission_metadata(record: ArtifactRecord) -> dict[str, Any]:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "artifact_types": [record.logical_type],
+            "artifact_record_hashes": [str(record.record_hash)],
+            "artifact_descriptors": [
+                {
+                    "logical_type": record.logical_type,
+                    "sha256": record.sha256,
+                    "registry_record_hash": str(record.record_hash),
+                    "parent_artifacts": [],
+                    "parent_record_hashes": [],
+                }
+            ],
+        }
+
     def _handler_audit(self, manifest: dict[str, Any]) -> None:
         verification = self.verify(str(manifest["run_id"]))
+        # The rubric is the only event recorded inside this stage.  Admit it
+        # before any derived evidence, so that the saved projection and the
+        # ledger agree while the rest of the stage runs.
+        if verification["status"] == "PASS" and self._admit_readiness_rubric(manifest):
+            verification = self.verify(str(manifest["run_id"]))
         if verification["status"] != "PASS":
             self._queue_terminal(
                 manifest,
@@ -11496,70 +12162,12 @@ class ScientistOneOrchestrator:
             "limitations": evidence_checks["R6"],
             "artifact_quality": evidence_checks["R0"],
         }
-        rubric_bytes = read_confined_bytes(
-            self.root,
-            "configs/paper_readiness_rubric.json",
-            reject_hardlinks=True,
-            max_bytes=1024 * 1024,
-        )
-        if rubric_bytes is None:
-            raise OrchestrationError("readiness rubric disappeared")
         run_id = str(manifest["run_id"])
         registry = self._registry(run_id)
         ledger = EventLedger(
             self.root,
             Path("runs") / run_id / "events.jsonl",
         )
-        rubric_record = register_frozen_readiness_rubric(
-            registry,
-            rubric_bytes,
-        )
-        self._bind_registered_control_artifact(
-            manifest,
-            "paper_readiness_rubric",
-            rubric_record,
-        )
-        rubric_events = tuple(
-            event
-            for event in ledger.validate().events
-            if rubric_record.sha256 in event.artifact_hashes
-        )
-        if not rubric_events:
-            rubric_event = ledger.record(
-                run_id=run_id,
-                event_id=f"event-{int(manifest['event_count']) + 1:04d}",
-                timestamp=_utc_now(),
-                actor_role=Role.PROTOCOL_DESIGNER,
-                state_before=MacroState.AUDIT,
-                requested_state_after=MacroState.AUDIT,
-                artifact_hashes=(rubric_record.sha256,),
-                code_version=str(manifest["code_fingerprint"]),
-                configuration_hash=str(manifest["configuration_sha256"]),
-                dataset_identifiers=manifest["fixture_identifiers"],
-                random_seeds=manifest["random_seeds"],
-                reason="freeze exact paper-readiness rubric before R-check authority",
-                event_type="CHECKPOINT",
-                metadata={
-                    "schema_version": SCHEMA_VERSION,
-                    "artifact_types": [rubric_record.logical_type],
-                    "artifact_record_hashes": [str(rubric_record.record_hash)],
-                    "artifact_descriptors": [
-                        {
-                            "logical_type": rubric_record.logical_type,
-                            "sha256": rubric_record.sha256,
-                            "registry_record_hash": str(rubric_record.record_hash),
-                            "parent_artifacts": [],
-                            "parent_record_hashes": [],
-                        }
-                    ],
-                },
-            )
-            manifest["event_count"] = int(manifest["event_count"]) + 1
-            manifest["ledger_head_hash"] = rubric_event.event_hash
-        elif len(rubric_events) != 1:
-            raise OrchestrationError(
-                "readiness rubric must have one exact ledger admission"
-            )
         authority_records = tuple(
             register_r_check_authority(
                 registry,
@@ -11595,7 +12203,9 @@ class ScientistOneOrchestrator:
             authority_artifact_sha256s=(
                 item.sha256 for item in authority_records
             ),
-            rubric_artifact_sha256=rubric_record.sha256,
+            rubric_artifact_sha256=str(
+                manifest["artifacts"]["paper_readiness_rubric"]["sha256"]
+            ),
         )
         self._bind_registered_control_artifact(
             manifest,
@@ -11897,6 +12507,23 @@ class ScientistOneOrchestrator:
 
     @_project_command
     def advance_once(self, run_id: str) -> dict[str, Any]:
+        try:
+            return self._advance_once(run_id)
+        except (_InterruptedEvidenceMismatch, FrozenArtifactError) as exc:
+            if self._active_interruption(run_id) is None:
+                raise
+            self._interrupted_evidence = None
+            manifest = self.load_manifest(run_id)
+            self._queue_terminal(
+                manifest,
+                "STOP_SECURITY",
+                "interrupted evidence differs from its re-derived stage output",
+                evidence={"detail": str(exc)},
+            )
+            self._transition_terminal(manifest)
+            return self.status(run_id)
+
+    def _advance_once(self, run_id: str) -> dict[str, Any]:
         manifest = self.load_manifest(run_id)
         self._assert_no_newer_external_checkpoint(manifest)
         pilot_disposition = self._pilot_operation_disposition(manifest)
@@ -12204,10 +12831,26 @@ class ScientistOneOrchestrator:
 
     @_project_command
     def resume(self, run_id: str) -> dict[str, Any]:
+        self._interrupted_evidence = None
+        try:
+            return self._resume(run_id)
+        finally:
+            self._interrupted_evidence = None
+
+    def _resume(self, run_id: str) -> dict[str, Any]:
         manifest = self.load_manifest(run_id)
         conflict = self._external_checkpoint_conflict_report(manifest)
         if conflict is not None:
             return self._external_checkpoint_refusal_status(manifest, conflict)
+        if self._interrupted_append(manifest):
+            # A torn final append never committed. Let the existing recovery
+            # owner quarantine it before the interrupted step is classified.
+            self._recovery_report(manifest)
+        interrupted = self._interrupted_transition(manifest)
+        if interrupted is not None and interrupted["events"]:
+            manifest = self._roll_forward_interrupted_transition(manifest, interrupted)
+        elif interrupted is not None:
+            self._interrupted_evidence = interrupted
         pilot_disposition = self._pilot_operation_disposition(manifest)
         if pilot_disposition is not None:
             return pilot_disposition
@@ -12322,6 +12965,10 @@ class ScientistOneOrchestrator:
         # state below guarantees that resume never re-enters CONFIRM.
         verification = self.verify(run_id)
         if verification["status"] != "PASS":
+            # The valid ledger, not the refused projection, names the next
+            # event; otherwise an unexpected event would block its own stop.
+            manifest["event_count"] = recovery.ledger_event_count
+            manifest["ledger_head_hash"] = recovery.ledger_head_hash
             self._queue_terminal(
                 manifest,
                 "STOP_SECURITY",
