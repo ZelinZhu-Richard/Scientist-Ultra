@@ -5,6 +5,7 @@ import hashlib
 import tempfile
 import unittest
 
+from scientist_one import scientific_design
 from scientist_one.artifacts import ArtifactRegistry, MAX_ARTIFACT_PARENTS
 from scientist_one.experiments import (
     AblationResult as ManifestAblationResult,
@@ -1425,6 +1426,42 @@ class EvaluationContractTests(unittest.TestCase):
                 executed_baseline_ids=("baseline-strong",),
                 candidate_conditions=make_conditions(),
                 central_superiority_claim=True,
+            )
+
+    def test_projection_owned_observation_needs_no_number_frozen_in_advance(
+        self,
+    ) -> None:
+        validate = scientific_design._validate_baseline_registry_core
+        arguments = {
+            "executed_baseline_ids": ("baseline-strong",),
+            "candidate_conditions": make_conditions(),
+            "central_superiority_claim": True,
+            "verified_exclusion_baseline_ids": frozenset(),
+        }
+        honest = BaselineRegistry((make_baseline(observed_metric=None),))
+        reports = validate(honest, observation_from_projection=True, **arguments)
+        self.assertEqual([item.equivalent for item in reports], [True])
+        with self.assertRaisesRegex(ScientificPromotionError, "observed metric"):
+            validate(honest, **arguments)
+        # Only the presence of the number changes; the comparison rules stay.
+        with self.assertRaisesRegex(ScientificPromotionError, "MUST_RUN"):
+            validate(
+                honest,
+                observation_from_projection=True,
+                **{**arguments, "executed_baseline_ids": ()},
+            )
+        with self.assertRaisesRegex(ScientificPromotionError, "unfair baseline"):
+            validate(
+                BaselineRegistry(
+                    (
+                        make_baseline(
+                            observed_metric=None,
+                            conditions=make_conditions(evaluator="other-evaluator"),
+                        ),
+                    )
+                ),
+                observation_from_projection=True,
+                **arguments,
             )
 
     def test_must_run_exclusion_booleans_never_authorize_omission(self) -> None:

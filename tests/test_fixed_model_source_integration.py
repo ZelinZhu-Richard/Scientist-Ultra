@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import textwrap
 import unittest
 
+from scientist_one import scientific_design
 from scientist_one.artifacts import ArtifactRegistry
 from scientist_one.errors import ArtifactError, ValidationError
 from scientist_one.domains import (
@@ -485,6 +486,45 @@ class FixedModelSourceIntegrationTests(unittest.TestCase):
             lines["_require_projection_fixed_model_reference_work"],
         )
         self.assertLess(lines["_require_projection_fixed_model_reference_work"], min(return_lines))
+
+    def test_only_projection_replay_may_omit_the_frozen_baseline_observation(self):
+        module = ast.parse(inspect.getsource(scientific_design))
+        callers = {}
+        for function in module.body:
+            if not isinstance(function, ast.FunctionDef):
+                continue
+            for node in ast.walk(function):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "_validate_baseline_registry_core"
+                ):
+                    callers.setdefault(function.name, []).append(
+                        any(
+                            keyword.arg == "observation_from_projection"
+                            and isinstance(keyword.value, ast.Constant)
+                            and keyword.value.value is True
+                            for keyword in node.keywords
+                        )
+                    )
+        projection = {name for name, flags in callers.items() if any(flags)}
+        self.assertTrue(all(len(flags) == 1 for flags in callers.values()))
+        self.assertEqual(
+            projection,
+            {
+                "_derive_projection_checked_result_evidence",
+                "_build_bounded_mean_optional_superiority",
+                "build_checked_superiority_promotion_v2",
+            },
+        )
+        self.assertEqual(
+            set(callers) - projection,
+            {
+                "validate_baseline_registry",
+                "_derive_checked_result_evidence",
+                "_derive_checked_superiority_promotion",
+            },
+        )
 
     def test_fixed_model_reference_helper_replays_binding_and_requires_complete_join(self):
         source = _normalized(_require_projection_fixed_model_reference_work)

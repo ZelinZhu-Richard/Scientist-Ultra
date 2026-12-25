@@ -12734,7 +12734,15 @@ def _validate_baseline_registry_core(
     candidate_conditions: ComparisonConditions,
     central_superiority_claim: bool,
     verified_exclusion_baseline_ids: frozenset[str],
+    observation_from_projection: bool = False,
 ) -> tuple[FairnessReport, ...]:
+    """Validate executed baselines against one frozen registry.
+
+    A design frozen before execution cannot hold the baseline number.  Callers
+    that derive it from a replayed native projection say so explicitly; every
+    other caller still needs the registered observation.
+    """
+
     if not isinstance(registry, BaselineRegistry):
         raise ScientificDesignError("registry must be BaselineRegistry")
     executed = _identifiers(
@@ -12764,7 +12772,7 @@ def _validate_baseline_registry_core(
         entry = registry.baseline(baseline_id)
         if entry.status is BaselineStatus.INCOMPATIBLE:
             raise ScientificPromotionError("an INCOMPATIBLE baseline cannot be executed as comparable")
-        if entry.observed_metric is None:
+        if entry.observed_metric is None and not observation_from_projection:
             raise ScientificPromotionError(
                 f"executed baseline lacks an observed metric: {baseline_id}"
             )
@@ -26520,6 +26528,7 @@ def _derive_projection_checked_result_evidence(
         candidate_conditions=contract.candidate_conditions,
         central_superiority_claim=False,
         verified_exclusion_baseline_ids=frozenset(verified_exclusions),
+        observation_from_projection=True,
     )
     if any(not item.equivalent for item in fairness):
         raise ScientificPromotionError(
@@ -27752,6 +27761,7 @@ def _build_bounded_mean_optional_superiority(
         evidence.contract.baseline_registry, executed_baseline_ids=(evidence.baseline_id,),
         candidate_conditions=evidence.contract.candidate_conditions,
         central_superiority_claim=True, verified_exclusion_baseline_ids=verified_exclusions,
+        observation_from_projection=True,
     )
     numeric = _require_bounded_mean_optional_superiority_numeric(
         policy, evidence.bounded_mean_result, evidence.contract.statistical_plan,
@@ -27866,6 +27876,7 @@ def build_checked_superiority_promotion_v2(
                 if item.status is BaselineStatus.MUST_RUN
                 and item.baseline_id != projection_evidence.baseline_id
             ),
+            observation_from_projection=True,
         )
         validate_statistical_evidence(
             projection_evidence.contract.statistical_plan,
