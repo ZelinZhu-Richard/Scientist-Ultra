@@ -64,6 +64,7 @@ def _spec(
     data: Path,
     configuration: Path,
     evaluator: Path,
+    interpreter: str | None = None,
 ) -> FrozenRunSpec:
     runtime_root = Path(sys.base_prefix).resolve(strict=True)
     direct_interpreter = (
@@ -76,7 +77,7 @@ def _spec(
         experiment_id="experiment-local-seatbelt",
         hypothesis_id="hypothesis-local-seatbelt",
         phase=ExperimentPhase.EXPLORATORY,
-        argv=(str(direct_interpreter), "-I", "-S", "-B", script.name),
+        argv=(interpreter or str(direct_interpreter), "-I", "-S", "-B", script.name),
         working_directory=".",
         code_sha256=hashlib.sha256(script.read_bytes()).hexdigest(),
         data_sha256=hashlib.sha256(data.read_bytes()).hexdigest(),
@@ -256,12 +257,150 @@ class LocalMacIsolationUnitTests(unittest.TestCase):
                 isolation_mode=LocalMacIsolationMode.REQUIRED,
             )
 
+    def test_python_launchers_resolve_to_their_final_interpreter_image(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+
+            def executable(path: Path) -> Path:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"synthetic executable\n")
+                path.chmod(0o755)
+                return path
+
+            developer = root / "Developer"
+            version = developer / "Python3.framework" / "Versions" / "3.9"
+            launcher = executable(version / "bin" / "python3.9")
+            link = root / "bin" / "python3"
+            link.parent.mkdir()
+            link.symlink_to(launcher)
+            image_path = version / "Resources/Python.app/Contents/MacOS/Python"
+            with self.assertRaisesRegex(ExperimentError, "interpreter image"):
+                LocalMacBackend._isolated_python_image(link)
+
+            image = executable(image_path)
+            self.assertEqual(LocalMacBackend._isolated_python_image(link), image)
+            self.assertEqual(LocalMacBackend._isolated_python_image(image), image)
+
+            # The Apple shim is followed through the selected developer tools.
+            tool = developer / "usr" / "bin" / "python3"
+            tool.parent.mkdir(parents=True)
+            tool.symlink_to(launcher)
+            shim = Path("/usr/bin/python3")
+            with patch(
+                "scientist_one.experiments.subprocess.run",
+                return_value=subprocess.CompletedProcess((), 0, f"{developer}\n", ""),
+            ) as select:
+                self.assertEqual(LocalMacBackend._isolated_python_image(shim), image)
+            self.assertEqual(select.call_args.args[0], ["/usr/bin/xcode-select", "-p"])
+            self.assertEqual(
+                select.call_args.kwargs["env"], {"PATH": "/usr/bin:/bin"}
+            )
+            with (
+                patch(
+                    "scientist_one.experiments.subprocess.run",
+                    return_value=subprocess.CompletedProcess((), 2, "", "none"),
+                ),
+                self.assertRaisesRegex(ExperimentError, "system Python shim"),
+            ):
+                LocalMacBackend._isolated_python_image(shim)
+
+            standalone = executable(root / "standalone" / "bin" / "python3.11")
+            self.assertEqual(
+                LocalMacBackend._isolated_python_image(standalone), standalone
+            )
+
+            image.unlink()
+            outside = executable(root / "outside" / "Python")
+            image.symlink_to(outside)
+            with self.assertRaisesRegex(ExperimentError, "outside its framework"):
+                LocalMacBackend._isolated_python_image(link)
+
 
 @unittest.skipUnless(
     os.environ.get("SCIENTIST_ONE_RUN_MACOS_SEATBELT_INTEGRATION") == "1",
     "set SCIENTIST_ONE_RUN_MACOS_SEATBELT_INTEGRATION=1 for the real host probe",
 )
 class LocalMacIsolationIntegrationTests(unittest.TestCase):
+    def test_python_launchers_run_under_the_unchanged_single_target_profile(
+        self,
+    ) -> None:
+        if sys.platform != "darwin" or not _seatbelt_probe_succeeds():
+            self.skipTest("macOS Seatbelt is not actually available in this execution context")
+        for interpreter in dict.fromkeys(("/usr/bin/python3", sys.executable)):
+            with (
+                self.subTest(interpreter=Path(interpreter).name),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                paths = {
+                    kind: root / f"{kind}.{'py' if kind == 'code' else 'json'}"
+                    for kind in ("code", "data", "configuration", "evaluator")
+                }
+                for kind, path in paths.items():
+                    path.write_text(
+                        _WORKER if kind == "code" else f'{{"fixture":"{kind}"}}\n',
+                        encoding="utf-8",
+                    )
+                run_spec = _spec(
+                    paths["code"],
+                    data=paths["data"],
+                    configuration=paths["configuration"],
+                    evaluator=paths["evaluator"],
+                    interpreter=interpreter,
+                )
+
+                def backend() -> LocalMacBackend:
+                    return LocalMacBackend(
+                        root,
+                        allowed_executables=(interpreter,),
+                        isolation_mode=LocalMacIsolationMode.REQUIRED,
+                    )
+
+                first = backend()
+                receipt = first.submit(
+                    run_spec,
+                    idempotency_key="launcher-submit",
+                    input_artifact_paths={
+                        kind: path.name for kind, path in paths.items()
+                    },
+                )
+                self.assertEqual(
+                    receipt.state,
+                    RunState.SUCCEEDED,
+                    msg=first.reconcile(receipt.job_id).reason,
+                )
+                job = (
+                    root
+                    / ".scientist-one-build/experiments/local-mac"
+                    / receipt.job_id
+                )
+                evidence = safe_json_loads(
+                    (job / "local-isolation-launch-1.json").read_bytes()
+                )
+                target = evidence["target_executable_path"]
+                self.assertEqual(target, str(Path(target).resolve(strict=True)))
+                if target != interpreter:
+                    self.assertEqual(
+                        evidence["requested_executable_path"], interpreter
+                    )
+                profile = evidence["launch_argv"][2]
+                self.assertEqual(profile.count("(allow process-exec"), 1)
+                self.assertIn(f'(allow process-exec\n    (literal "{target}")\n)', profile)
+                self.assertIn("(deny network*)", profile)
+                self.assertNotIn("process-fork", profile)
+                denials = safe_json_loads((job / "seed-7.json").read_bytes())[
+                    "seatbelt_denials"
+                ]
+                self.assertEqual(
+                    set(denials), {"loopback_bind_errno", "outside_job_write_errno"}
+                )
+                self.assertEqual(
+                    backend()
+                    .recover(run_spec, idempotency_key="launcher-recover")
+                    .state,
+                    RunState.SUCCEEDED,
+                )
+
     def test_exact_launch_evidence_recovery_and_tamper_failure(self) -> None:
         if sys.platform != "darwin" or not _seatbelt_probe_succeeds():
             self.skipTest("macOS Seatbelt is not actually available in this execution context")

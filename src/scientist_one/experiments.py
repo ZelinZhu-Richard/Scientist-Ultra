@@ -110,6 +110,8 @@ MAX_BATCH_SIZE = 1_000_000
 LOCAL_PROCESS_TERM_GRACE_SECONDS = 0.5
 LOCAL_PROCESS_KILL_GRACE_SECONDS = 2.0
 LOCAL_MAC_SANDBOX_EXECUTABLE = "/usr/bin/sandbox-exec"
+LOCAL_MAC_SYSTEM_PYTHON_SHIM = "/usr/bin/python3"
+LOCAL_MAC_XCODE_SELECT_EXECUTABLE = "/usr/bin/xcode-select"
 LOCAL_MAC_ISOLATION_SCHEMA = "SCIENTIST_ONE_LOCAL_MAC_ISOLATION_LAUNCH_V1"
 LOCAL_MAC_SANDBOX_PROFILE_SCHEMA = "SCIENTIST_ONE_LOCAL_MAC_SEATBELT_PROFILE_V1"
 LOCAL_MAC_MAX_ISOLATED_LAUNCHES = 1_024
@@ -3611,6 +3613,74 @@ class LocalMacBackend:
             raise ExperimentError("allowlisted target executable is not executable")
         return resolved
 
+    @staticmethod
+    def _isolated_python_image(launcher: Path) -> Path:
+        """Return the interpreter image that one Python launcher would execute.
+
+        Seatbelt admits exactly one executable. Apple's ``/usr/bin/python3``
+        shim and framework ``bin/python3`` launchers each execute a second
+        file, so an isolated launch must start with that final image. Following
+        the launcher here leaves the sandbox profile unchanged.
+        """
+
+        selected = launcher
+        if str(launcher) == LOCAL_MAC_SYSTEM_PYTHON_SHIM:
+            # Use the job's PATH-only environment, so that the caller's
+            # DEVELOPER_DIR cannot select a different interpreter.
+            try:
+                completed = subprocess.run(
+                    [LOCAL_MAC_XCODE_SELECT_EXECUTABLE, "-p"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env={"PATH": "/usr/bin:/bin"},
+                    timeout=5,
+                    check=False,
+                )
+            except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+                raise ExperimentError(
+                    "REQUIRED isolation cannot resolve the system Python shim"
+                ) from exc
+            developer_directory = Path(completed.stdout.rstrip("\n"))
+            if completed.returncode != 0 or not developer_directory.is_absolute():
+                raise ExperimentError(
+                    "REQUIRED isolation cannot resolve the system Python shim"
+                )
+            selected = developer_directory / "usr" / "bin" / "python3"
+        try:
+            image = selected.resolve(strict=True)
+            version_root = image.parent.parent
+            if (
+                image.parent.name == "bin"
+                and version_root.parent.name == "Versions"
+                and version_root.parent.parent.suffix == ".framework"
+            ):
+                image = (
+                    version_root / "Resources/Python.app/Contents/MacOS/Python"
+                ).resolve(strict=True)
+                if not image.is_relative_to(version_root):
+                    raise ExperimentError(
+                        "framework Python image is outside its framework version"
+                    )
+        except (OSError, RuntimeError) as exc:
+            raise ExperimentError(
+                "REQUIRED isolation cannot resolve the Python interpreter image"
+            ) from exc
+        if not image.is_file() or not os.access(image, os.X_OK):
+            raise ExperimentError(
+                "REQUIRED isolation Python interpreter image is not executable"
+            )
+        return image
+
+    def _resolve_launch_executable(self, spec: FrozenRunSpec) -> Path:
+        target = self._resolve_target_executable(spec)
+        if (
+            self._isolation_mode is LocalMacIsolationMode.REQUIRED
+            and Path(spec.argv[0]).name.lower().startswith("python")
+        ):
+            return self._isolated_python_image(target)
+        return target
+
     def _validate_required_target(self, spec: FrozenRunSpec) -> None:
         if self._isolation_mode is not LocalMacIsolationMode.REQUIRED:
             return
@@ -3627,6 +3697,7 @@ class LocalMacBackend:
             expected_kind="file",
             reject_hardlinks=True,
         )
+        self._resolve_launch_executable(spec)
 
     def _normalize_execution_input_paths(
         self,
@@ -4072,7 +4143,7 @@ class LocalMacBackend:
             expected_kind="directory",
             allow_root=True,
         )
-        target_executable = self._resolve_target_executable(job.spec)
+        target_executable = self._resolve_launch_executable(job.spec)
         sandbox_executable = Path(LOCAL_MAC_SANDBOX_EXECUTABLE)
         profile = self._seatbelt_profile(
             job,
@@ -4145,6 +4216,9 @@ class LocalMacBackend:
             "scientific_evidence": False,
             "network_isolation_attested": False,
         }
+        requested_executable = self._resolve_target_executable(job.spec)
+        if requested_executable != target_executable:
+            evidence["requested_executable_path"] = str(requested_executable)
         atomic_write_bytes(
             self._root,
             relative_job / profile_name,
@@ -4291,7 +4365,7 @@ class LocalMacBackend:
                 raise ExperimentIntegrityError(
                     "isolated launch target argv is malformed"
                 )
-            target_executable = self._resolve_target_executable(job.spec)
+            target_executable = self._resolve_launch_executable(job.spec)
             expected_target_argv = (
                 (
                     str(target_executable),
@@ -4558,7 +4632,7 @@ class LocalMacBackend:
                 launch_environment[
                     f"SCIENTIST_ONE_INPUT_{kind.upper()}_FD"
                 ] = str(descriptor)
-            target_executable = self._resolve_target_executable(spec)
+            target_executable = self._resolve_launch_executable(spec)
             exact_target_argv = (str(target_executable), *spec.argv[1:])
             if input_fds:
                 if set(input_fds) != set(LOCAL_MAC_EXECUTION_INPUT_KINDS):
