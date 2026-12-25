@@ -25,10 +25,16 @@ from typing import Callable, Iterable, Mapping, Never, Sequence
 from .artifacts import (
     ArtifactRecord,
     ArtifactRegistry,
+    LOGICAL_QUARANTINE_METADATA_SUFFIX,
     MAX_ARTIFACT_OBJECT_BYTES,
     MAX_REGISTRY_RECORDS,
 )
-from .errors import PathSecurityError, UnsafeSerializationError
+from .errors import (
+    ArtifactError,
+    PathSecurityError,
+    UnsafeSerializationError,
+    ValidationError,
+)
 from .holdout import (
     ConfirmatoryEvaluatorSpec,
     CustodyAdmissionSnapshot,
@@ -1818,6 +1824,51 @@ class RecoveryManager:
                 raise
         return tuple(records)
 
+    def _recover_interrupted_registry(
+        self,
+        registry: ArtifactRegistry,
+        events: Sequence[Mapping[str, object]],
+    ) -> list[QuarantineRecord]:
+        """Set aside unfinished publications, never a ledger-bound artifact.
+
+        A refusal is not an error here: the registry stays invalid and the
+        caller's validation reports it.
+        """
+
+        committed: set[str] = set()
+        for event in events:
+            hashes = event.get("artifact_hashes")
+            if isinstance(hashes, (list, tuple)):
+                committed.update(item for item in hashes if isinstance(item, str))
+        records: list[QuarantineRecord] = []
+        try:
+            for quarantined in registry.quarantine_incomplete(
+                committed_digests=committed
+            ):
+                sidecar = quarantined + LOGICAL_QUARANTINE_METADATA_SUFFIX
+                value = safe_json_loads(
+                    read_confined_bytes(
+                        self.project_root,
+                        sidecar,
+                        reject_hardlinks=True,
+                        max_bytes=self.maximum_metadata_bytes,
+                    ),
+                    max_bytes=self.maximum_metadata_bytes,
+                )
+                records.append(
+                    QuarantineRecord(
+                        original_relative_path=value["original_relative_path"],
+                        quarantine_relative_path=quarantined,
+                        reason=value["reason"],
+                        size_bytes=value["size_bytes"],
+                        sha256=value["sha256"],
+                        metadata_relative_path=sidecar,
+                    )
+                )
+        except (ArtifactError, PathSecurityError, ValidationError):
+            pass
+        return records
+
     def create_checkpoint(
         self,
         payload: Mapping[str, object],
@@ -3124,6 +3175,13 @@ class RecoveryManager:
             artifacts = ArtifactValidationResult(True, 0, ())
         else:
             artifacts = self.validate_artifacts(artifact_registry)
+            if not artifacts.valid and isinstance(artifact_registry, ArtifactRegistry):
+                quarantined.extend(
+                    self._recover_interrupted_registry(
+                        artifact_registry, ledger.events
+                    )
+                )
+                artifacts = self.validate_artifacts(artifact_registry)
         if not artifacts.valid:
             action = persisted_stop_action or (
                 ResumeAction.STOP_SECURITY
@@ -3193,6 +3251,13 @@ class RecoveryManager:
             quarantined.extend(
                 self.quarantine_incomplete(incomplete_paths, protected_paths=protected)
             )
+            if quarantined and isinstance(artifact_registry, ArtifactRegistry):
+                try:
+                    artifact_registry.remove_empty_prefixes()
+                except ArtifactError as exc:
+                    raise RecoveryError(
+                        f"registry cleanup after quarantine failed: {exc}"
+                    ) from exc
             checkpoint = self.select_checkpoint(
                 checkpoint_dir,
                 ledger,

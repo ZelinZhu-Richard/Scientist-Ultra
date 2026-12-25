@@ -62,6 +62,8 @@ MAX_PROVENANCE_DEPTH = 2_048
 MAX_PROVENANCE_EDGES = 250_000
 LOGICAL_QUARANTINE_SCHEMA_VERSION = "artifact-logical-quarantine/v1"
 LOGICAL_QUARANTINE_METADATA_SUFFIX = ".metadata.json"
+PARTIAL_NAME_RE = re.compile(r"\.(?P<name>.+)\.[0-9a-f]{32}\.partial", re.DOTALL)
+ORPHAN_OBJECT_ERROR = "content objects without metadata were detected"
 
 
 def artifact_record_hash(value: Mapping[str, Any]) -> str:
@@ -1003,6 +1005,7 @@ class ArtifactRegistry:
         *,
         max_bytes: int,
         read_bytes: bool = True,
+        link_count: int = 1,
     ) -> tuple[bytes | None, tuple[int, int, int, int, int, int, int]]:
         flags = (
             os.O_RDONLY
@@ -1015,7 +1018,7 @@ class ArtifactRegistry:
             named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
             if (
                 not stat.S_ISREG(before.st_mode)
-                or before.st_nlink != 1
+                or before.st_nlink != link_count
                 or (before.st_dev, before.st_ino) != (named.st_dev, named.st_ino)
                 or before.st_size > max_bytes
             ):
@@ -1127,6 +1130,9 @@ class ArtifactRegistry:
                 existing = None
             if existing is not None:
                 if existing == data:
+                    # An interrupted publication may have left this name without
+                    # its directory flush; later records must not outlive it.
+                    os.fsync(directory_fd)
                     return
                 raise ArtifactCollisionError(
                     "immutable registry destination already contains different bytes"
@@ -1276,6 +1282,69 @@ class ArtifactRegistry:
                 os.close(descriptor)
             os.close(directory_fd)
 
+    def _finish_interrupted_link(
+        self, guard: _RegistryMutationLock, relative: Path
+    ) -> None:
+        """Drop the temporary name left by a kill between link and unlink.
+
+        The caller holds the mutation lock, so no live publication owns the
+        name.  Anything other than one entry with exactly its own temporary
+        name is left in place for the ordinary checks to refuse.
+        """
+
+        directory_key = self._registry_directory_key(relative.parent)
+        directory_fd, name = self._open_registry_parent(
+            guard, relative, create=False
+        )
+        try:
+            try:
+                metadata = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 2:
+                return
+            identity = (metadata.st_dev, metadata.st_ino)
+            mutation = self._prepare_registry_directory_mutation(
+                guard, directory_key
+            )
+            temporary_names = [
+                entry
+                for entry, device, inode, _mode in mutation.entries
+                if (device, inode) == identity
+                and (match := PARTIAL_NAME_RE.fullmatch(entry)) is not None
+                and match["name"] == name
+            ]
+            if len(temporary_names) != 1:
+                return
+            if self.objects_path in relative.parents:
+                content, _fingerprint = self._read_regular_at_with_fingerprint(
+                    directory_fd,
+                    name,
+                    max_bytes=MAX_ARTIFACT_OBJECT_BYTES,
+                    link_count=2,
+                )
+                if content is None or sha256_bytes(content) != name:
+                    raise ArtifactCorruptionError(
+                        "interrupted artifact object does not match its name"
+                    )
+            os.unlink(temporary_names[0], dir_fd=directory_fd)
+            self._finish_registry_directory_mutation(
+                guard, mutation, removed=(temporary_names[0],)
+            )
+            remaining = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            if (
+                remaining.st_nlink != 1
+                or (remaining.st_dev, remaining.st_ino) != identity
+            ):
+                raise ArtifactCorruptionError(
+                    "interrupted registry entry changed during recovery"
+                )
+            os.fsync(directory_fd)
+        except OSError as exc:
+            raise ArtifactError("interrupted registry link recovery failed") from exc
+        finally:
+            os.close(directory_fd)
+
     def _read_content(
         self, guard: _RegistryMutationLock, relative: Path
     ) -> bytes:
@@ -1390,6 +1459,11 @@ class ArtifactRegistry:
         )
         os.close(directory_fd)
 
+        # A killed writer may have left this exact artifact half published.
+        # Complete that publication; other unfinished entries still refuse.
+        self._finish_interrupted_link(guard, object_relative)
+        self._finish_interrupted_link(guard, metadata_relative)
+
         # An existing metadata record defines the immutable identity. Verify it
         # before accepting an idempotent registration.
         if self._registry_entry_exists(guard, metadata_relative):
@@ -1413,11 +1487,23 @@ class ArtifactRegistry:
             raise ArtifactCollisionError("content digest already has different metadata")
 
         try:
-            current = self._verify_all_locked(guard, raise_on_error=True)
+            current = self._verify_all_locked(guard)
+            if not current.valid:
+                self._quarantine_partials_locked(guard, digest=digest)
+                current = self._verify_all_locked(guard)
         except ArtifactCorruptionError as exc:
             raise ArtifactCollisionError(
                 "artifact registry is corrupt before publication"
             ) from exc
+        # The only tolerated defect is this artifact's own object without its
+        # metadata; the publication below re-reads and compares its bytes.
+        if not current.valid and (
+            current.errors != (ORPHAN_OBJECT_ERROR,)
+            or current.orphan_paths != (object_relative.as_posix(),)
+        ):
+            raise ArtifactCollisionError(
+                "artifact registry is corrupt before publication"
+            )
         if current.count >= MAX_REGISTRY_RECORDS:
             raise ArtifactError("artifact registry record limit would be exceeded")
 
@@ -1772,7 +1858,11 @@ class ArtifactRegistry:
                         stack.append((parent, False))
 
     def _walk_regular(
-        self, guard: _RegistryMutationLock, relative_root: Path
+        self,
+        guard: _RegistryMutationLock,
+        relative_root: Path,
+        *,
+        interrupted_links: list[Path] | None = None,
     ) -> tuple[list[Path], list[str]]:
         files: list[Path] = []
         errors: list[str] = []
@@ -1827,6 +1917,15 @@ class ArtifactRegistry:
                                     limit_exceeded = True
                                     break
                                 files.append(self.policy.root / child_relative)
+                            elif (
+                                interrupted_links is not None
+                                and stat.S_ISREG(metadata.st_mode)
+                                and (match := PARTIAL_NAME_RE.fullmatch(name))
+                                is not None
+                            ):
+                                interrupted_links.append(
+                                    directory_relative / match["name"]
+                                )
                             else:
                                 errors.append("registry contains a link, special file, or hard link")
                 except OSError:
@@ -1896,7 +1995,8 @@ class ArtifactRegistry:
             if (
                 value.get("schema_version")
                 != LOGICAL_QUARANTINE_SCHEMA_VERSION
-                or value.get("reason") != "INCOMPLETE_WRITE"
+                or value.get("reason")
+                not in {"INCOMPLETE_WRITE", "OBJECT_WITHOUT_METADATA"}
                 or not isinstance(source_text, str)
                 or not isinstance(copy_text, str)
                 or not isinstance(digest, str)
@@ -1910,13 +2010,18 @@ class ArtifactRegistry:
                 )
             source_relative = Path(source_text)
             copy_relative = Path(copy_text)
+            unregistered_object = value["reason"] == "OBJECT_WITHOUT_METADATA"
             if (
                 source_relative.is_absolute()
                 or copy_relative.is_absolute()
                 or ".." in source_relative.parts
                 or ".." in copy_relative.parts
-                or not source_relative.name.endswith(
-                    (".partial", ".tmp", ".incomplete")
+                or (
+                    source_relative != self._object_relative(digest)
+                    if unregistered_object
+                    else not source_relative.name.endswith(
+                        (".partial", ".tmp", ".incomplete")
+                    )
                 )
                 or (
                     self.objects_path not in source_relative.parents
@@ -1947,6 +2052,10 @@ class ArtifactRegistry:
                 raise ArtifactCorruptionError(
                     "artifact quarantine copy differs from its tombstone"
                 )
+            if unregistered_object:
+                # The object itself was moved aside.  This evidence never hides
+                # an object that is still, or again, in the content store.
+                continue
             try:
                 source_bytes = self._read_registry_bytes(
                     guard,
@@ -2030,7 +2139,7 @@ class ArtifactRegistry:
         }
         orphan_paths = tuple(sorted(actual_objects - known_objects))
         if orphan_paths:
-            errors.append("content objects without metadata were detected")
+            errors.append(ORPHAN_OBJECT_ERROR)
         if logical_quarantine_valid:
             try:
                 stable_quarantine = self._logical_quarantine_sources_locked(guard)
@@ -2091,75 +2200,248 @@ class ArtifactRegistry:
             )
         return tuple(sorted(candidates))
 
-    def quarantine_incomplete(self) -> tuple[str, ...]:
-        """Copy partial files and logically quarantine their exact contents."""
+    def quarantine_incomplete(
+        self, *, committed_digests: Iterable[str] = ()
+    ) -> tuple[str, ...]:
+        """Recover interrupted publications without discarding their bytes.
 
+        Partial files are copied and logically quarantined.  An object whose
+        metadata was never published is copied to quarantine and then removed
+        from the content store, but only if every other entry verifies, no
+        record names it, and it is not one of ``committed_digests``.
+        """
+
+        committed = frozenset(committed_digests)
         lock = self._open_mutation_lock()
         try:
-            return self._quarantine_incomplete_locked(lock)
+            self._finish_interrupted_links_locked(lock)
+            quarantined = self._quarantine_partials_locked(lock)
+            return quarantined + self._quarantine_orphan_objects_locked(
+                lock, committed
+            )
         finally:
             self._unlock_mutation(lock)
 
-    def _quarantine_incomplete_locked(
+    def remove_empty_prefixes(self) -> None:
+        """Remove digest-prefix directories that no longer hold any entry.
+
+        Setting an interrupted publication aside can leave its prefix
+        directories behind, and an exact file census of a run refuses them.
+        """
+
+        lock = self._open_mutation_lock()
+        try:
+            for relative in (self.objects_path, self.metadata_path):
+                self._remove_empty_prefixes_locked(lock, relative)
+        finally:
+            self._unlock_mutation(lock)
+
+    def _remove_empty_prefixes_locked(
+        self, guard: _RegistryMutationLock, relative_root: Path
+    ) -> None:
+        root_key = self._registry_directory_key(relative_root)
+        root_fd = self._open_registry_directory(guard, relative_root, create=False)
+        try:
+            snapshot = self._prepare_registry_directory_mutation(guard, root_key)
+            for name, _device, _inode, mode in snapshot.entries:
+                if (
+                    not stat.S_ISDIR(mode)
+                    or re.fullmatch(r"[0-9a-f]{2}", name) is None
+                ):
+                    continue
+                child_fd = self._open_registry_directory(
+                    guard, relative_root / name, create=False
+                )
+                try:
+                    with os.scandir(child_fd) as entries:
+                        empty = next(entries, None) is None
+                finally:
+                    os.close(child_fd)
+                if not empty:
+                    continue
+                mutation = self._prepare_registry_directory_mutation(
+                    guard, root_key
+                )
+                # rmdir refuses a directory that gained an entry meanwhile.
+                os.rmdir(name, dir_fd=root_fd)
+                key = root_key + (name,)
+                os.close(guard.directory_fds.pop(key))
+                guard.directory_identities.pop(key)
+                guard.directory_change_times.pop(key)
+                self._finish_registry_directory_mutation(
+                    guard, mutation, removed=(name,)
+                )
+            os.fsync(root_fd)
+        except OSError as exc:
+            raise ArtifactError("empty registry prefix cannot be removed") from exc
+        finally:
+            os.close(root_fd)
+
+    def _finish_interrupted_links_locked(
         self, guard: _RegistryMutationLock
+    ) -> None:
+        interrupted: list[Path] = []
+        for relative in (
+            self.objects_path,
+            self.metadata_path,
+            self.quarantine_path,
+        ):
+            try:
+                self._walk_regular(guard, relative, interrupted_links=interrupted)
+            except FileNotFoundError:
+                continue
+        for relative in interrupted:
+            self._finish_interrupted_link(guard, relative)
+
+    def _quarantine_orphan_objects_locked(
+        self,
+        guard: _RegistryMutationLock,
+        committed: frozenset[str],
     ) -> tuple[str, ...]:
-        paths = self._incomplete_paths_locked(guard)
-        if not paths:
+        current = self._verify_all_locked(guard)
+        if current.errors != (ORPHAN_OBJECT_ERROR,):
             return ()
+        orphans = tuple(Path(item) for item in current.orphan_paths)
+        for relative in orphans:
+            if (
+                re.fullmatch(r"[0-9a-f]{64}", relative.name) is None
+                or relative != self._object_relative(relative.name)
+                or sha256_bytes(self._read_registry_bytes(guard, relative))
+                != relative.name
+            ):
+                raise ArtifactCorruptionError(
+                    "content object without metadata does not match its name"
+                )
+            if relative.name in committed:
+                raise ArtifactCorruptionError(
+                    "committed artifact metadata is absent"
+                )
+        quarantined: list[str] = []
+        for relative in orphans:
+            quarantined.append(
+                self._quarantine_copy_locked(
+                    guard, relative, reason="OBJECT_WITHOUT_METADATA"
+                )
+            )
+            self._remove_quarantined_object_locked(guard, relative)
+        return tuple(quarantined)
+
+    def _remove_quarantined_object_locked(
+        self, guard: _RegistryMutationLock, relative: Path
+    ) -> None:
+        directory_key = self._registry_directory_key(relative.parent)
+        directory_fd, name = self._open_registry_parent(
+            guard, relative, create=False
+        )
+        descriptor: int | None = None
+        try:
+            descriptor = os.open(
+                name,
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=directory_fd,
+            )
+            held = os.fstat(descriptor)
+            content, fingerprint = self._read_regular_at_with_fingerprint(
+                directory_fd, name, max_bytes=MAX_ARTIFACT_OBJECT_BYTES
+            )
+            if (
+                content is None
+                or sha256_bytes(content) != name
+                or fingerprint != self._regular_file_fingerprint(held)
+            ):
+                raise ArtifactCorruptionError(
+                    "content object changed during quarantine"
+                )
+            mutation = self._prepare_registry_directory_mutation(
+                guard, directory_key
+            )
+            os.unlink(name, dir_fd=directory_fd)
+            self._finish_registry_directory_mutation(
+                guard, mutation, removed=(name,)
+            )
+            if os.fstat(descriptor).st_nlink != 0:
+                raise ArtifactCorruptionError(
+                    "a replacement object was removed during quarantine"
+                )
+            os.fsync(directory_fd)
+        except OSError as exc:
+            raise ArtifactError("content object quarantine failed") from exc
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            os.close(directory_fd)
+
+    def _quarantine_partials_locked(
+        self, guard: _RegistryMutationLock, *, digest: str | None = None
+    ) -> tuple[str, ...]:
+        quarantined: list[str] = []
+        for path in self._incomplete_paths_locked(guard):
+            if digest is not None:
+                match = PARTIAL_NAME_RE.fullmatch(path.name)
+                if match is None or match["name"] not in {digest, f"{digest}.json"}:
+                    continue
+            relative = path.relative_to(self.policy.root)
+            quarantined.append(
+                self._quarantine_copy_locked(
+                    guard, relative, reason="INCOMPLETE_WRITE"
+                )
+            )
+        return tuple(quarantined)
+
+    def _quarantine_copy_locked(
+        self, guard: _RegistryMutationLock, relative: Path, *, reason: str
+    ) -> str:
         directory_fd = self._open_registry_directory(
             guard, self.quarantine_path, create=True
         )
         os.close(directory_fd)
-        quarantined: list[str] = []
-        for path in paths:
-            relative = path.relative_to(self.policy.root)
-            content = self._read_registry_bytes(guard, relative)
-            digest = sha256_bytes(content)
-            source_key = sha256_bytes(relative.as_posix().encode("utf-8"))
-            destination_name = (
-                f"{source_key[:16]}-{digest[:16]}-{path.name}.quarantine"
+        content = self._read_registry_bytes(guard, relative)
+        digest = sha256_bytes(content)
+        source_key = sha256_bytes(relative.as_posix().encode("utf-8"))
+        destination_name = (
+            f"{source_key[:16]}-{digest[:16]}-{relative.name}.quarantine"
+        )
+        destination_relative = self.quarantine_path / destination_name
+        sidecar_relative = destination_relative.with_name(
+            destination_name + LOGICAL_QUARANTINE_METADATA_SUFFIX
+        )
+        try:
+            self._publish_immutable(guard, destination_relative, content)
+            tombstone = canonical_json_bytes(
+                {
+                    "schema_version": LOGICAL_QUARANTINE_SCHEMA_VERSION,
+                    "original_relative_path": relative.as_posix(),
+                    "quarantine_relative_path": destination_relative.as_posix(),
+                    "reason": reason,
+                    "size_bytes": len(content),
+                    "sha256": digest,
+                }
             )
-            destination_relative = self.quarantine_path / destination_name
-            sidecar_relative = destination_relative.with_name(
-                destination_name + LOGICAL_QUARANTINE_METADATA_SUFFIX
+            self._publish_immutable(guard, sidecar_relative, tombstone)
+            current = self._read_registry_bytes(guard, relative)
+            if current != content:
+                raise ArtifactError(
+                    "incomplete artifact changed during logical quarantine"
+                )
+            covered = self._logical_quarantine_sources_locked(guard)
+            if reason == "INCOMPLETE_WRITE" and relative.as_posix() not in covered:
+                raise ArtifactError(
+                    "logical artifact quarantine did not bind its source"
+                )
+            quarantine_fd = self._open_registry_directory(
+                guard, self.quarantine_path, create=False
             )
             try:
-                self._publish_immutable(guard, destination_relative, content)
-                tombstone = canonical_json_bytes(
-                    {
-                        "schema_version": LOGICAL_QUARANTINE_SCHEMA_VERSION,
-                        "original_relative_path": relative.as_posix(),
-                        "quarantine_relative_path": destination_relative.as_posix(),
-                        "reason": "INCOMPLETE_WRITE",
-                        "size_bytes": len(content),
-                        "sha256": digest,
-                    }
-                )
-                self._publish_immutable(guard, sidecar_relative, tombstone)
-                current = self._read_registry_bytes(guard, relative)
-                if current != content:
-                    raise ArtifactError(
-                        "incomplete artifact changed during logical quarantine"
-                    )
-                if relative.as_posix() not in self._logical_quarantine_sources_locked(
-                    guard
-                ):
-                    raise ArtifactError(
-                        "logical artifact quarantine did not bind its source"
-                    )
-                quarantine_fd = self._open_registry_directory(
-                    guard, self.quarantine_path, create=False
-                )
-                try:
-                    os.fsync(quarantine_fd)
-                finally:
-                    os.close(quarantine_fd)
-            except (OSError, ArtifactError) as exc:
-                if isinstance(exc, ArtifactError):
-                    raise
-                raise ArtifactError("incomplete artifact quarantine failed") from exc
-            quarantined.append(destination_relative.as_posix())
-        return tuple(quarantined)
+                os.fsync(quarantine_fd)
+            finally:
+                os.close(quarantine_fd)
+        except (OSError, ArtifactError) as exc:
+            if isinstance(exc, ArtifactError):
+                raise
+            raise ArtifactError("incomplete artifact quarantine failed") from exc
+        return destination_relative.as_posix()
 
 
 ContentAddressedArtifactRegistry = ArtifactRegistry
