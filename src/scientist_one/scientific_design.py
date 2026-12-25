@@ -24436,8 +24436,14 @@ def _recompute_two_sided_sign_p_value(
         return 1.0
     positives = sum(value > 0.0 for value in nonzero)
     smaller = min(positives, len(nonzero) - positives)
-    tail = sum(math.comb(len(nonzero), index) for index in range(smaller + 1))
-    return min(1.0, 2.0 * tail / (2 ** len(nonzero)))
+    term = tail = 1
+    for index in range(1, smaller + 1):
+        term = term * (len(nonzero) - index + 1) // index
+        tail += term
+    # Integer division stays exact past 1023 pairs. An exact sign p-value is
+    # never zero, so one too small for binary64 becomes the smallest positive
+    # number instead of a false zero.
+    return min(1.0, max(math.ulp(0.0), (2 * tail) / (1 << len(nonzero))))
 
 
 def _parse_checked_frozen_run_spec(value: Mapping[str, Any]) -> FrozenRunSpec:
@@ -24810,9 +24816,15 @@ def _require_checked_execution_evidence(
         if not isinstance(unit_ids_value, list):
             raise ScientificPromotionError("paired unit IDs must be a JSON array")
         try:
-            unit_ids = _identifiers(tuple(unit_ids_value), "paired unit IDs")
+            unit_ids = _identifiers(
+                tuple(unit_ids_value),
+                "paired unit IDs",
+                maximum=MAX_CHECKED_SUPERIORITY_UNITS,
+            )
         except ScientificDesignError as exc:
-            raise ScientificPromotionError("paired unit identities are malformed") from exc
+            raise ScientificPromotionError(
+                f"paired unit identities are unsupported: {exc}"
+            ) from exc
         candidate_values = _checked_number_list(
             output["candidate_values"], "raw candidate paired values"
         )
@@ -28247,10 +28259,14 @@ def _derive_checked_superiority_promotion(
             tuple(aggregate["executed_baseline_ids"]), "executed_baseline_ids"
         )
         aggregate_unit_ids = _identifiers(
-            tuple(aggregate["paired_unit_ids"]), "aggregate paired unit IDs"
+            tuple(aggregate["paired_unit_ids"]),
+            "aggregate paired unit IDs",
+            maximum=MAX_CHECKED_SUPERIORITY_UNITS,
         )
     except ScientificDesignError as exc:
-        raise ScientificPromotionError("aggregate evidence identities are malformed") from exc
+        raise ScientificPromotionError(
+            f"aggregate evidence identities are unsupported: {exc}"
+        ) from exc
     if (
         executed != execution.executed_baseline_ids
         or aggregate["seed_order"] != list(execution.spec.seeds)

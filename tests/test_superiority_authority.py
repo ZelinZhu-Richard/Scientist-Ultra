@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -8,7 +9,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from scientist_one import scientific_design
 from scientist_one.artifacts import ArtifactRecord, ArtifactRegistry
+from scientist_one.bounded_mean_inference import ConditionalSignResult
 from scientist_one.experiments import (
     AblationResult as ManifestAblationResult,
     EvidenceClass,
@@ -52,6 +55,7 @@ from scientist_one.scientific_design import (
     CHECKED_SUPERIORITY_SCIENTIFIC_PURPOSE,
     CHECKED_SUPERIORITY_STATISTICS_SCHEMA,
     CHECKED_UNIT_SEED_AGGREGATION_ALGORITHM_V1,
+    MAX_CHECKED_SUPERIORITY_UNITS,
     PROXY_INFERENCE_EVIDENCE_SCHEMA,
     PROXY_INFERENCE_VALIDATION_METHOD,
     BaselineExclusion,
@@ -584,7 +588,7 @@ def _registered_inputs(
     exact_sign_p = (
         1.0
         if candidate_value == baseline_value
-        else 2.0 / (2 ** len(candidate_values))
+        else max(math.ulp(0.0), 2 / (1 << len(candidate_values)))
     )
     statistics_value = {
         "schema_version": CHECKED_SUPERIORITY_STATISTICS_SCHEMA,
@@ -2018,6 +2022,60 @@ class CheckedSuperiorityBoundaryTests(unittest.TestCase):
                 "no supported backend-produced.*attestation",
             ):
                 _attempt_checked(values)
+
+    def test_checked_unit_bound_is_the_documented_numeric_bound(self) -> None:
+        for units in (513, 1024, MAX_CHECKED_SUPERIORITY_UNITS):
+            with self.subTest(units=units), TemporaryDirectory() as directory:
+                values = _registered_inputs(Path(directory), units_per_seed=units)
+                with self.assertRaisesRegex(
+                    ScientificPromotionError, "no supported backend-produced"
+                ):
+                    _attempt_checked(values)
+        with TemporaryDirectory() as directory:
+            values = _registered_inputs(
+                Path(directory), units_per_seed=MAX_CHECKED_SUPERIORITY_UNITS + 1
+            )
+            with self.assertRaisesRegex(
+                ScientificPromotionError, "paired unit IDs exceeds 4096 entries"
+            ):
+                _attempt_checked(values)
+
+    def test_sign_p_value_is_exact_across_the_whole_unit_bound(self) -> None:
+        recompute = scientific_design._recompute_two_sided_sign_p_value
+
+        def differences(positive: int, negative: int, ties: int = 0):
+            return (1.0,) * positive + (-1.0,) * negative + (0.0,) * ties
+
+        for positive, negative, ties, expected in (
+            (0, 0, 7, 1.0),
+            (24, 0, 0, 2.0**-23),
+            (0, 24, 3, 2.0**-23),
+            (3, 1, 0, 0.625),
+            (5, 5, 0, 1.0),
+            (1023, 0, 0, 2.0**-1022),
+            (1024, 0, 0, 2.0**-1023),
+            (1075, 0, 0, math.ulp(0.0)),
+            (4096, 0, 0, math.ulp(0.0)),
+            (2048, 2048, 0, 1.0),
+        ):
+            with self.subTest(positive=positive, negative=negative, ties=ties):
+                self.assertEqual(
+                    recompute(differences(positive, negative, ties)), expected
+                )
+        for positive, negative in ((600, 424), (540, 500), (2200, 1896), (4000, 96)):
+            with self.subTest(positive=positive, negative=negative):
+                total = positive + negative
+                exact = Fraction(
+                    2 * sum(math.comb(total, i) for i in range(negative + 1)),
+                    2**total,
+                )
+                actual = recompute(differences(positive, negative))
+                self.assertEqual(actual, max(float(exact), math.ulp(0.0)))
+                reference = ConditionalSignResult(positive, negative, 0)
+                self.assertLessEqual(actual, reference.p_value_upper)
+                self.assertGreaterEqual(
+                    actual, math.nextafter(reference.p_value_upper, 0.0)
+                )
 
     def test_arbitrary_eligibility_json_and_boolean_flips_never_promote(self) -> None:
         for value in (True, False):
