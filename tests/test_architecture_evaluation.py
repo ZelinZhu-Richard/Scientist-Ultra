@@ -11,7 +11,10 @@ import hashlib
 import json
 from pathlib import Path
 import stat
+import sys
+import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,6 +90,14 @@ class ArchitectureEvaluationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.suite = _load_json(SUITE_PATH)
+        try:
+            REPORT_PATH.lstat()
+        except FileNotFoundError:
+            # The report is the owner's private evaluation record. It cannot be
+            # regenerated here, and a stand-in would be fabricated evidence.
+            raise unittest.SkipTest(
+                "private capture reports/architecture_evaluation.json is absent"
+            ) from None
         cls.report = _load_json(REPORT_PATH)
 
     def test_report_schema_and_frozen_suite_binding(self) -> None:
@@ -305,6 +316,37 @@ class ArchitectureEvaluationTests(unittest.TestCase):
             self.assertTrue(fresh_evidence)
             for record in fresh_evidence:
                 self._assert_evidence_record(record)
+
+
+class PrivateCaptureAvailabilityTests(unittest.TestCase):
+    def outcome(self, report_path: Path) -> unittest.TestResult:
+        case = ArchitectureEvaluationTests(
+            "test_report_schema_and_frozen_suite_binding"
+        )
+        result = unittest.TestResult()
+        with mock.patch.object(sys.modules[__name__], "REPORT_PATH", report_path):
+            unittest.TestSuite((case,)).run(result)
+        return result
+
+    def test_absent_private_report_is_skipped_by_name(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            result = self.outcome(Path(temporary) / "reports" / "absent.json")
+        self.assertTrue(result.wasSuccessful())
+        self.assertEqual(result.testsRun, 0)
+        self.assertEqual(len(result.skipped), 1)
+        self.assertIn("reports/architecture_evaluation.json", result.skipped[0][1])
+
+    def test_present_but_unsafe_or_malformed_report_is_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            malformed = Path(temporary) / "malformed.json"
+            malformed.write_text("{}{", encoding="utf-8")
+            linked = Path(temporary) / "linked.json"
+            linked.symlink_to(Path(temporary) / "missing.json")
+            for path in (malformed, linked):
+                with self.subTest(path=path.name):
+                    result = self.outcome(path)
+                    self.assertFalse(result.wasSuccessful())
+                    self.assertEqual(result.skipped, [])
 
 
 if __name__ == "__main__":
