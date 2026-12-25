@@ -143,6 +143,27 @@ _FORBIDDEN_CALLER_HEADERS = frozenset(
         "transfer-encoding",
     }
 )
+# Response fields that frame, decode, redirect, or schedule the exchange.  A
+# repeated or empty one is ambiguous and stays refused; any other response field
+# may legally repeat or be empty (for example Set-Cookie, Vary, or Link).
+_SINGLETON_RESPONSE_HEADERS = frozenset(
+    {
+        "connection",
+        "content-encoding",
+        "content-length",
+        "content-range",
+        "content-type",
+        "host",
+        "location",
+        "proxy-connection",
+        "retry-after",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+_COOKIE_RESPONSE_HEADERS = frozenset({"set-cookie", "set-cookie2"})
 _DEFAULT_RECORDED_RESPONSE_HEADERS = (
     "content-type",
     "content-length",
@@ -310,9 +331,11 @@ def _headers(
         name, value = item
         if not isinstance(name, str) or not _HEADER_RE.fullmatch(name):
             raise EgressPolicyError("invalid header name")
-        value = _bounded_text(value, "header value", maximum=8192)
         lowered = name.lower()
-        if lowered in seen:
+        repeatable = not caller_supplied and lowered not in _SINGLETON_RESPONSE_HEADERS
+        if not (repeatable and value == ""):
+            value = _bounded_text(value, "header value", maximum=8192)
+        if lowered in seen and not repeatable:
             raise EgressPolicyError("duplicate headers are ambiguous")
         if caller_supplied and lowered in _FORBIDDEN_CALLER_HEADERS:
             raise EgressDeniedError("caller-controlled authorization or transport header is forbidden")
@@ -330,6 +353,23 @@ def _header_value(headers: Sequence[tuple[str, str]], name: str) -> str | None:
     if len(matches) > 1:
         raise EgressDeniedError("duplicate response control header is ambiguous")
     return matches[0] if matches else None
+
+
+def _recorded_response_headers(
+    headers: Sequence[tuple[str, str]],
+    policy: EgressPolicy,
+) -> dict[str, str]:
+    """Return the policy-recorded fields, combining repeats without loss."""
+
+    recorded: dict[str, str] = {}
+    for name, value in headers:
+        lowered = name.lower()
+        if lowered not in policy.recorded_response_headers or not value:
+            continue
+        recorded[lowered] = (
+            f"{recorded[lowered]}, {value}" if lowered in recorded else value
+        )
+    return dict(sorted(recorded.items()))
 
 
 def _safe_hash(value: bytes) -> str:
@@ -447,6 +487,8 @@ class EgressPolicy:
                 raise EgressPolicyError(f"{label} contains an invalid name")
         if any(value in _FORBIDDEN_CALLER_HEADERS for value in request_headers):
             raise EgressPolicyError("request header allowlist contains a transport-owned header")
+        if any(value in _COOKIE_RESPONSE_HEADERS for value in recorded_headers):
+            raise EgressPolicyError("response cookies cannot be recorded")
         object.__setattr__(self, "allowed_request_headers", request_headers)
         object.__setattr__(self, "recorded_response_headers", recorded_headers)
 
@@ -2144,7 +2186,8 @@ def _build_pmc_framed_response_reader():
                     refuse()
                 name, value = field(raw)
                 lowered = name.lower()
-                if lowered in names or lowered in header_names or lowered in trailer_controls:
+                if (not value or lowered in names or lowered in header_names
+                        or lowered in trailer_controls):
                     refuse()
                 names.add(lowered)
                 trailers.append((name, value))
@@ -2675,6 +2718,7 @@ def _build_stdlib_https_send() -> Callable[..., TransportResponse]:
     exact_header_re = _HEADER_RE
     exact_media_type_re = _MEDIA_TYPE_RE
     exact_forbidden_headers = _FORBIDDEN_CALLER_HEADERS
+    exact_singleton_headers = _SINGLETON_RESPONSE_HEADERS
     exact_sequence_type = Sequence
     exact_max_headers = MAX_HEADERS
     exact_max_header_bytes = MAX_HEADER_BYTES
@@ -2709,6 +2753,7 @@ def _build_stdlib_https_send() -> Callable[..., TransportResponse]:
         ("_HEADER_RE", exact_header_re),
         ("_MEDIA_TYPE_RE", exact_media_type_re),
         ("_FORBIDDEN_CALLER_HEADERS", exact_forbidden_headers),
+        ("_SINGLETON_RESPONSE_HEADERS", exact_singleton_headers),
         ("Sequence", exact_sequence_type),
         ("TransportResponse", exact_response_type),
         ("EgressDeniedError", exact_egress_denied),
@@ -2996,6 +3041,7 @@ def _build_transport_authority_classifier() -> Callable[[object], str]:
     exact_header_re = _HEADER_RE
     exact_media_type_re = _MEDIA_TYPE_RE
     exact_forbidden_headers = _FORBIDDEN_CALLER_HEADERS
+    exact_singleton_headers = _SINGLETON_RESPONSE_HEADERS
     exact_sequence_type = Sequence
     exact_egress_denied = EgressDeniedError
     exact_egress_policy_error = EgressPolicyError
@@ -3067,6 +3113,7 @@ def _build_transport_authority_classifier() -> Callable[[object], str]:
             and _HEADER_RE is exact_header_re
             and _MEDIA_TYPE_RE is exact_media_type_re
             and _FORBIDDEN_CALLER_HEADERS is exact_forbidden_headers
+            and _SINGLETON_RESPONSE_HEADERS is exact_singleton_headers
             and Sequence is exact_sequence_type
             and EgressDeniedError is exact_egress_denied
             and EgressPolicyError is exact_egress_policy_error
@@ -4983,11 +5030,7 @@ class EgressGateway:
         captured_at = self._timestamp()
         final_observed = observe_time(require_remaining=True)
         observe_transport_authority()
-        recorded_headers = {
-            name.lower(): value
-            for name, value in response.headers
-            if name.lower() in policy.recorded_response_headers
-        }
+        recorded_headers = _recorded_response_headers(response.headers, policy)
         receipt_payload: dict[str, object] = {
             "schema_version": EGRESS_RESPONSE_RECEIPT_SCHEMA,
             "kind": "EXTERNAL_RESPONSE_RECEIPT",
@@ -5003,7 +5046,7 @@ class EgressGateway:
             "status_code": response.status_code,
             "content_type": content_type,
             "body_size": len(response.body),
-            "headers": dict(sorted(recorded_headers.items())),
+            "headers": recorded_headers,
             "attempts": attempts,
             "captured_at": captured_at,
             "network_used": network_used,
@@ -5773,8 +5816,7 @@ def _prepare_audited_transport_execution_claim(
             "issued_at": captured_at,
         }
         if wire_selected:
-            if receipt.get("headers") != dict(sorted((name.lower(), value) for name, value in response.headers
-                                                     if name.lower() in policy_snapshot.recorded_response_headers)):
+            if receipt.get("headers") != _recorded_response_headers(response.headers, policy_snapshot):
                 return None
             _replay_pmc_wire_attempts(registry, policy_snapshot, request_payload, receipt)
             unsigned.update(schema_version=PMC_WIRE_AUTHORITY_SCHEMA,

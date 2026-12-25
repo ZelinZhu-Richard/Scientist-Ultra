@@ -129,11 +129,15 @@ class PmcFramingCandidateTests(unittest.TestCase):
     def test_strict_headers_folding_duplicates_controls_and_obs_text(self):
         prefix = b"HTTP/1.1 200 OK\r\n"
         for field in (b" Content-Length: 0\r\n", b"Content-Length : 0\r\n", b"MissingColon\r\n",
-                      b"X: \r\n", b"X: a\x00b\r\n", b"X: a\x7fb\r\n", b"X: y\n",
-                      b"X: a\r\nX: b\r\n", b"X: a\r\n\tfold\r\n"):
+                      b"X: a\x00b\r\n", b"X: a\x7fb\r\n", b"X: y\n", b"X: a\r\n\tfold\r\n",
+                      b"Connection: \r\n", b"Connection: close\r\nConnection: Upgrade\r\n",
+                      b"Content-Length: 0\r\n", b"Retry-After: 1\r\nRetry-After: 2\r\n"):
             with self.subTest(field=field):
                 self.reject(prefix + field + b"Content-Length: 0\r\n\r\n")
         self.accept(wire(b"", headers=[(b"X", b"\t\xff visible\t"), (b"Content-Length", b"0")]), b"")
+        for field in (b"X: \r\n", b"X: a\r\nX: b\r\n"):  # Legal outside control fields.
+            with self.subTest(field=field):
+                self.accept(prefix + field + b"Content-Length: 0\r\n\r\n", b"")
 
     def test_informational_head_chain_limits_and_no_header_promotion(self):
         interim = wire(b"", headers=[(b"X-Info", b"discard")], status=103)
