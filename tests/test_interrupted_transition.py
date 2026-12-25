@@ -663,6 +663,12 @@ class InterruptedTransitionTests(SyntheticRunTests):
         def memory(report):
             report["hardware_profile"]["physical_memory_bytes"]["value"] = 1
 
+        def no_profile(report):
+            report["hardware_profile"] = {}
+
+        def malformed_probe(report):
+            report["hardware_profile"]["physical_cpu_count"] = "unknown"
+
         def device(report):
             report["device_selection"]["selected"] = "other"
 
@@ -671,6 +677,8 @@ class InterruptedTransitionTests(SyntheticRunTests):
             field("resource_controller_config_sha256"),
             field("configuration_inventory_aggregate_sha256"),
             memory,
+            no_profile,
+            malformed_probe,
             device,
         ):
             with self.subTest(change=change):
@@ -938,6 +946,31 @@ class InterruptedTransitionTests(SyntheticRunTests):
                 self.assertEqual(registry.list_records(), records)
                 self.assertEqual(self.events(run_id), events)
                 self.assertEqual(self.orchestrator.verify(run_id)["status"], "PASS")
+
+    def test_committed_stop_never_carries_forged_stage_evidence(self) -> None:
+        for destination, reason in (
+            ("STOP_SECURITY", "semantic verification refused resume"),
+            ("STOP_SCIENTIFIC_INVALIDITY", kernel._RECOVERY_REFUSED_REASON),
+        ):
+            with self.subTest(destination=destination):
+                run_id = self.orchestrator.start()["run_id"]
+                self.advance_to(run_id, "CHARTER")
+                forger = self.fresh("resume", run_id)
+                manifest = self.manifest(run_id)
+                forger._artifact(
+                    manifest,
+                    "research_charter",
+                    {"forged": True},
+                    creator=Role.PROBLEM_INVESTIGATOR.value,
+                )
+                forger._queue_terminal(manifest, destination, reason, evidence={})
+                with kill("CHARTER", "after event"), self.assertRaises(_Killed):
+                    forger._transition_terminal(manifest)
+                self.fresh("resume", run_id).resume(run_id)
+                self.assertNotIn(
+                    "research_charter", self.manifest(run_id)["artifacts"]
+                )
+                self.assertEqual(self.orchestrator.verify(run_id)["status"], "FAIL")
 
     def test_recheck_of_a_committed_step_never_adds_evidence(self) -> None:
         run_id = self.orchestrator.start()["run_id"]

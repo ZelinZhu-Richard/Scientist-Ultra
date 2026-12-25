@@ -972,6 +972,63 @@ class LocalMacControlTests(unittest.TestCase):
                     RunState.SUCCEEDED,
                 )
 
+    def test_resume_log_planted_by_an_earlier_leg_is_a_failure(self) -> None:
+        for name in ("stdout-resume-2.log", "stderr-resume-999999999.log"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+
+                def runner(run_spec, job_directory, environment):
+                    self._write_bound_checkpoint(run_spec, job_directory, environment)
+                    (job_directory / name).write_bytes(b"forged")
+                    return ExecutionResult(75, stdout=b"real")
+
+                run_spec = spec("run-planted-later-log")
+                with self.assertRaisesRegex(ExperimentIntegrityError, "resume logs"):
+                    self._diagnostic_backend(root, runner).submit(
+                        run_spec, idempotency_key="planted-later"
+                    )
+                self.assertEqual(
+                    self._never_running_backend(root)
+                    .recover(run_spec, idempotency_key="planted-later-again")
+                    .state,
+                    RunState.FAILED,
+                )
+
+    def test_resume_waiting_behind_another_backend_keeps_the_success(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            finished = 0
+
+            def runner(run_spec, job_directory, environment):
+                nonlocal finished
+                finished += 1
+                if finished == 1:
+                    self._write_bound_checkpoint(run_spec, job_directory, environment)
+                    return ExecutionResult(75, stdout=b"first")
+                if finished == 2:
+                    write_manifest(run_spec, job_directory)
+                return ExecutionResult(0, stdout=b"leg %d" % finished)
+
+            run_spec = spec("run-waiting-resume")
+            waiting = self._diagnostic_backend(root, runner)
+            job_id = waiting.submit(run_spec, idempotency_key="waiting").job_id
+
+            def other_backend_first(timeout=None):
+                other = self._diagnostic_backend(root, runner)
+                other.recover(run_spec, idempotency_key="other")
+                self.assertEqual(other.resume(job_id).state, RunState.SUCCEEDED)
+                return True
+
+            with mock.patch.object(waiting, "_execution_slots") as slots:
+                slots.acquire.side_effect = other_backend_first
+                self.assertEqual(waiting.resume(job_id).state, RunState.SUCCEEDED)
+            self.assertEqual(
+                self._never_running_backend(root)
+                .recover(run_spec, idempotency_key="waiting-again")
+                .state,
+                RunState.SUCCEEDED,
+            )
+
     def test_log_planted_during_a_resume_is_still_a_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -986,7 +1043,7 @@ class LocalMacControlTests(unittest.TestCase):
             run_spec = spec("run-planted-resume-log")
             backend = self._diagnostic_backend(root, runner)
             receipt = backend.submit(run_spec, idempotency_key="planted-resume")
-            with self.assertRaises((PathSecurityError, OSError)):
+            with self.assertRaisesRegex(ExperimentIntegrityError, "resume logs"):
                 backend.resume(receipt.job_id)
             self.assertEqual(
                 self._never_running_backend(root)

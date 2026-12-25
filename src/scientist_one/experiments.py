@@ -2557,6 +2557,7 @@ class _LocalJob:
     execution_plan: AdaptiveExecutionPlan | None = None
     resumed_from_checkpoint_sha256: str | None = None
     execution_count: int = 0
+    resume_logs: frozenset[str] = frozenset()
     checkpoint_plan_bound: bool = False
     isolation_launch_evidence_sha256s: tuple[str, ...] = ()
     execution_mode: LocalMacExecutionMode = LocalMacExecutionMode.BOUND_BUILTIN
@@ -5418,6 +5419,10 @@ class LocalMacBackend:
         *,
         log_suffix: str,
     ) -> SubmissionReceipt:
+        # Only this backend names resume logs.  One that appeared while the
+        # worker ran is forged, whichever resume it pretends to describe.
+        if self._resume_log_names(job) != job.resume_logs:
+            raise ExperimentIntegrityError("worker changed the resume logs of its job")
         spec = job.spec
         job_id = job.job_id
         stdout_name = f"stdout{log_suffix}.log"
@@ -5498,23 +5503,30 @@ class LocalMacBackend:
         return self._receipt(job)
 
     @staticmethod
-    def _next_resume_log_index(job: _LocalJob) -> int:
-        """Return an index after every resume log that is already on disk.
-
-        A recovered job starts counting launches again, so the count alone
-        would name the log of an earlier resume.  The index is fixed before the
-        launch: a log that the worker plants afterwards still ends in failure.
-        """
-
+    def _resume_log_names(job: _LocalJob) -> frozenset[str]:
         try:
             names = os.listdir(job.directory)
         except OSError as exc:
             raise ExperimentIntegrityError(
                 "local job directory cannot be enumerated"
             ) from exc
+        return frozenset(
+            name
+            for name in names
+            if name.casefold().startswith(("stdout-resume-", "stderr-resume-"))
+        )
+
+    @staticmethod
+    def _next_resume_log_index(job: _LocalJob) -> int:
+        """Return an index after every resume log that was there before launch.
+
+        A recovered job starts counting launches again, so the count alone
+        would name the log of an earlier resume.
+        """
+
         used = [
             int(match.group(1))
-            for name in names
+            for name in job.resume_logs
             if (match := re.fullmatch(r"std(?:out|err)-resume-([0-9]{1,9})\.log", name))
         ]
         return max(job.execution_count, *used, 1) + 1
@@ -5534,7 +5546,6 @@ class LocalMacBackend:
                 raise ExperimentIntegrityError("checkpoint does not bind the execution plan")
             if checkpoint_sha256 != job.checkpoint_sha256:
                 raise ExperimentIntegrityError("checkpoint changed before resume")
-            log_index = self._next_resume_log_index(job)
             job.resumed_from_checkpoint_sha256 = checkpoint_sha256
             job.state = RunState.QUEUED
             job.reason = "EXPLICIT_CHECKPOINT_RESUME_QUEUED"
@@ -5552,6 +5563,15 @@ class LocalMacBackend:
                 self._execution_slots.release()
                 self._record_job_outcome(job)
                 return self._receipt(job)
+            try:
+                # After the wait: another backend may have resumed the job.
+                job.resume_logs = self._resume_log_names(job)
+            except ExperimentIntegrityError:
+                self._execution_slots.release()
+                job.state = RunState.PREEMPTED
+                job.reason = "LOCAL_RESUME_LOGS_UNREADABLE"
+                raise
+            log_index = self._next_resume_log_index(job)
             job.state = RunState.RUNNING
             job.execution_count += 1
         environment = self._scrubbed_environment(job.spec, job.directory)

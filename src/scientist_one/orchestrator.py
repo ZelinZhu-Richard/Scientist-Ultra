@@ -7124,10 +7124,19 @@ class ScientistOneOrchestrator:
             return
         projected = interrupted["projected"]
         closing = destination in TERMINAL_STATES
-        if destination == "STOP_SECURITY" or (
-            destination == "STOP_SCIENTIFIC_INVALIDITY"
-            and self._json_artifact_payload(projected, "terminal_report").get("reason")
-            == _RECOVERY_REFUSED_REASON
+        # Such a stop brings its own report and nothing else.  Any stage evidence
+        # that comes with it is held to the rule below.
+        if {
+            record.logical_type for record in interrupted["records"].values()
+        } == {"terminal_report"} and (
+            destination == "STOP_SECURITY"
+            or (
+                destination == "STOP_SCIENTIFIC_INVALIDITY"
+                and self._json_artifact_payload(projected, "terminal_report").get(
+                    "reason"
+                )
+                == _RECOVERY_REFUSED_REASON
+            )
         ):
             return
         previous = self._interrupted_evidence
@@ -7271,7 +7280,14 @@ class ScientistOneOrchestrator:
                 profile.get(name) if isinstance(profile.get(name), dict) else {}
                 for profile in (payload["hardware_profile"], observed["hardware_profile"])
             )
-            if saved.get("status") != "AVAILABLE" and saved.get("value") is None:
+            if "status" not in saved or "value" not in saved:
+                raise _InterruptedEvidenceMismatch(
+                    f"preflight evidence has no {name} observation"
+                )
+            if (
+                saved["status"] in {"UNAVAILABLE", "ERROR", "DENIED"}
+                and saved["value"] is None
+            ):
                 # Nothing was observed then, so nothing can disagree now, and
                 # waiting could never supply it.
                 continue
