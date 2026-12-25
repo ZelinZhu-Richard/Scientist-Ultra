@@ -38,7 +38,7 @@ from .claims import (
     artifact_registry_resolver,
 )
 from .device import DeviceManager, HardwareProfiler
-from .errors import FrozenArtifactError
+from .errors import FrozenArtifactError, ScientistOneError
 from .external import (
     EGRESS_ATTEMPT_SCHEMA,
     EGRESS_BUDGET_SCHEMA,
@@ -213,6 +213,21 @@ _PREFLIGHT_REPORT_FIELDS = {
     "resource_config_sha256", "resource_controller_config_sha256",
     "configuration_inventory_aggregate_sha256", "external_integrations",
 }
+
+
+def _committed_content_basis(event: LedgerEvent) -> str:
+    """Say how the content behind one rolled-forward event was checked."""
+
+    source = event.state_before.value
+    if source == event.requested_state_after.value:
+        return "COMPARED_WITH_CONFIGURATION"
+    if source == "PREFLIGHT":
+        return "LIVE_PREFLIGHT_CHECKED"
+    if source in _INTERRUPTED_REDERIVED_STAGES - {"AUDIT"}:
+        return "REDERIVED"
+    return "ADOPTED_FROM_COMMITTED_EVENT"
+
+
 _PILOT_FAILURE_SCHEMA = "pilot-call-failure/v1"
 _PILOT_FAILURE_REASON = "owned pilot callable raised; retained outputs are incomplete"
 _PILOT_FAILURE_FIELDS = {
@@ -6595,6 +6610,7 @@ class ScientistOneOrchestrator:
         return {
             "schema_version": _INTERRUPTED_RECOVERY_SCHEMA,
             "kind": "COMMITTED_EVENT_ROLLED_FORWARD",
+            "content_basis": _committed_content_basis(event),
             "event_id": event.event_id,
             "event_hash": event.event_hash,
             "saved_event_count": manifest["event_count"],
@@ -6623,6 +6639,26 @@ class ScientistOneOrchestrator:
             return EventLedger(self.root, path).validate().recoverable_truncated_tail
         except Exception:
             return False
+
+    def _settle_interrupted_writes(self, manifest: Mapping[str, Any]) -> None:
+        """Let the recovery owner set torn writes aside before classification.
+
+        A torn final append never committed, and a torn publication never
+        became an artifact.  Until they are quarantined, the step that they
+        interrupted cannot be recognized.  Any other corruption is refused by
+        that owner and stays visible to the ordinary checks.
+        """
+
+        if manifest.get("current_state") in {"CANDIDATE", *TERMINAL_STATES}:
+            return
+        torn = self._interrupted_append(manifest)
+        if not torn:
+            try:
+                torn = not self._registry(str(manifest["run_id"])).verify_all().valid
+            except ScientistOneError:
+                return
+        if torn:
+            self._recovery_report(manifest)
 
     def _classify_interrupted_transition(
         self, manifest: Mapping[str, Any]
@@ -6723,8 +6759,21 @@ class ScientistOneOrchestrator:
             record.origin
             in {_BUILTIN_OFFLINE_ARTIFACT_ORIGIN, _BUILTIN_GENERATED_ARTIFACT_ORIGIN}
             and record.created_at == manifest["created_at"]
-            and _supported_builtin_resource_command(
-                record.creation_command, run_id=str(manifest["run_id"])
+            and (
+                _supported_builtin_resource_command(
+                    record.creation_command, run_id=str(manifest["run_id"])
+                )
+                or (
+                    # The package command itself runs the RELEASE step.
+                    state == "RELEASE"
+                    and name == "release_candidate"
+                    and tuple(record.creation_command)
+                    == (
+                        "python3", "-I", "-S", "-B",
+                        "scripts/scientist_one_cli.py", "package",
+                        str(manifest["run_id"]),
+                    )
+                )
             )
         )
 
@@ -6921,8 +6970,12 @@ class ScientistOneOrchestrator:
         if adopted is not None:
             # This step had itself continued an earlier interruption.
             expected_keys.add(_INTERRUPTED_RECOVERY_KEY)
+            # Part of it may already be bound in the saved manifest; the exact
+            # receipt comparison below requires all of it to be bound.
+            registry = self._registry(str(manifest["run_id"]))
             earlier = {
-                item["sha256"]: records[item["sha256"]]
+                item["sha256"]: records.get(item["sha256"])
+                or registry.get_metadata(item["sha256"])
                 for item in adopted["artifacts"]
             }
             if not earlier or adopted != self._interrupted_evidence_receipt(
@@ -7030,6 +7083,70 @@ class ScientistOneOrchestrator:
             },
         }
 
+    def _recheck_committed_stage(
+        self, manifest: Mapping[str, Any], interrupted: Mapping[str, Any]
+    ) -> None:
+        """Hold a committed event to the same content rule as an absent one.
+
+        The event proves that the step was appended, not that its evidence is
+        what the stage produces.  A stage that can be repeated is repeated on
+        a detached projection and must reproduce every record.  PREFLIGHT is
+        checked against the live host.  CONFIRM, AUDIT and RELEASE cannot be
+        repeated; the recovery receipt says that their content was adopted.
+        """
+
+        event = interrupted["events"][0]
+        source = str(manifest["current_state"])
+        destination = event.requested_state_after.value
+        if source == destination or source not in _INTERRUPTED_REDERIVED_STAGES:
+            return
+        projected = interrupted["projected"]
+        closing = destination in TERMINAL_STATES
+        previous = self._interrupted_evidence
+        self._interrupted_evidence = dict(interrupted)
+        try:
+            if source == "PREFLIGHT":
+                live = self.preflight()
+                if not closing and live["status"] != "PASS":
+                    raise _PreflightPaused(live["resource_decision"])
+                self._interrupted_preflight_report(manifest, live)
+                return
+            if source == "AUDIT":
+                return
+            repeated = copy.deepcopy(dict(manifest))
+            self._HANDLERS[source](self, repeated)
+        finally:
+            self._interrupted_evidence = previous
+        pending = repeated.get("pending_terminal")
+        if closing:
+            report = self._json_artifact_payload(projected, "terminal_report")
+            if not isinstance(pending, dict) or safe_json_loads(
+                canonical_json_bytes(pending)
+            ) != {
+                "destination": report.get("terminal_state"),
+                "reason": report.get("reason"),
+                "evidence": report.get("evidence"),
+            }:
+                raise _InterruptedEvidenceMismatch(
+                    "committed terminal decision is not what its stage decides"
+                )
+        elif pending is not None:
+            raise _InterruptedEvidenceMismatch(
+                "committed transition is not what its stage decides"
+            )
+        expected = {
+            name: value
+            for name, value in projected["artifacts"].items()
+            if name != "terminal_report"
+        }
+        if repeated["artifacts"] != expected or (
+            not closing
+            and repeated["evaluator_decisions"] != projected["evaluator_decisions"]
+        ):
+            raise _InterruptedEvidenceMismatch(
+                "committed evidence was not produced by its stage"
+            )
+
     def _roll_forward_interrupted_transition(
         self, manifest: Mapping[str, Any], interrupted: Mapping[str, Any]
     ) -> dict[str, Any]:
@@ -7115,22 +7232,39 @@ class ScientistOneOrchestrator:
         )
         # Compare what would be written, not in-memory tuples and enums.
         observed = safe_json_loads(canonical_json_bytes(live))
-        saved_profile = payload["hardware_profile"]
-        live_profile = observed["hardware_profile"]
         different = [
             name
             for name in (*_PREFLIGHT_CONFIGURATION_FIELDS, "device_selection")
             if payload[name] != observed[name]
         ]
-        different.extend(
-            name
-            for name in _PREFLIGHT_IDENTITY_PROBES
-            if saved_profile.get(name) != live_profile.get(name)
-        )
+        unknown = []
+        for name in _PREFLIGHT_IDENTITY_PROBES:
+            saved, now = (
+                profile.get(name) if isinstance(profile.get(name), dict) else {}
+                for profile in (payload["hardware_profile"], observed["hardware_profile"])
+            )
+            if now.get("status") != "AVAILABLE":
+                # A busy host can fail to answer.  That is no evidence of a
+                # different host, and it is no agreement either.
+                if saved.get("status") == "AVAILABLE":
+                    unknown.append(name)
+            elif saved.get("value") != now.get("value"):
+                # Two probes can round one fact differently, so only the same
+                # probe can prove a difference.
+                (different if saved.get("source") == now.get("source") else unknown).append(name)
         if different:
             raise _InterruptedEvidenceMismatch(
                 "preflight evidence differs from the live host or configuration: "
                 + ", ".join(different)
+            )
+        if unknown:
+            raise _PreflightPaused(
+                {
+                    **observed["resource_decision"],
+                    "action": ResourceAction.PAUSE.value,
+                    "accept_new_work": False,
+                    "reasons": ["HOST_IDENTITY_UNAVAILABLE"],
+                }
             )
         return payload
 
@@ -10096,6 +10230,8 @@ class ScientistOneOrchestrator:
                     )
                 return self._vnext_fixture_status(run_id, operation)
             manifest = self.load_manifest(run_id)
+            if self._external_checkpoint_conflict_report(manifest) is None:
+                self._settle_interrupted_writes(manifest)
             interrupted = self._interrupted_transition(manifest)
             if interrupted is not None:
                 return self._interrupted_transition_status(manifest, interrupted)
@@ -10522,9 +10658,7 @@ class ScientistOneOrchestrator:
     def _handler_preflight(self, manifest: dict[str, Any]) -> None:
         # The live check always runs and always gates.  An interrupted record can
         # add a refusal, but can never replace this decision.
-        live = self.preflight()
-        adopted = self._interrupted_preflight_report(manifest, live)
-        payload = live
+        payload = live = self.preflight()
         frozen_configuration = self._json_artifact_payload(
             manifest, "frozen_configuration_inventory"
         )
@@ -10558,6 +10692,7 @@ class ScientistOneOrchestrator:
             and reasons <= _TRANSIENT_PAUSE_REASONS
         ):
             raise _PreflightPaused(decision)
+        adopted = self._interrupted_preflight_report(manifest, live)
         if adopted is not None:
             payload = adopted
         self._artifact(
@@ -13000,11 +13135,20 @@ class ScientistOneOrchestrator:
         conflict = self._external_checkpoint_conflict_report(manifest)
         if conflict is not None:
             return self._external_checkpoint_refusal_status(manifest, conflict)
-        if self._interrupted_append(manifest):
-            # A torn final append never committed. Let the existing recovery
-            # owner quarantine it before the interrupted step is classified.
-            self._recovery_report(manifest)
+        self._settle_interrupted_writes(manifest)
         interrupted = self._interrupted_transition(manifest)
+        if interrupted is not None and interrupted["events"]:
+            try:
+                self._recheck_committed_stage(manifest, interrupted)
+            except _PreflightPaused as paused:
+                return {
+                    **self.status(run_id),
+                    "status": "PAUSE",
+                    "resource_decision": paused.resource_decision,
+                }
+            except (_InterruptedEvidenceMismatch, FrozenArtifactError):
+                # Not what this stage produces: keep the ordinary refusal.
+                interrupted = None
         if interrupted is not None and interrupted["events"]:
             manifest = self._roll_forward_interrupted_transition(manifest, interrupted)
         elif interrupted is not None:

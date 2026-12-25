@@ -751,6 +751,143 @@ class InterruptedTransitionTests(SyntheticRunTests):
         )
         self.assert_security_stop(run_id)
 
+    @contextlib.contextmanager
+    def torn_publication(self, state: str, position: int):
+        """Kill one stage between an object and its metadata."""
+
+        real_publish = ArtifactRegistry._publish_immutable
+        current = ScientistOneOrchestrator._artifact
+        active = []
+        seen = []
+
+        def artifact(orchestrator, manifest, *args, **kwargs):
+            active.append(manifest["current_state"] == state)
+            try:
+                return current(orchestrator, manifest, *args, **kwargs)
+            finally:
+                active.pop()
+
+        def publish(registry, guard, relative, data):
+            if (
+                active
+                and active[-1]
+                and registry.metadata_path in relative.parents
+            ):
+                seen.append(relative)
+                if len(seen) == position:
+                    raise _Killed
+            return real_publish(registry, guard, relative, data)
+
+        with mock.patch.object(
+            ScientistOneOrchestrator, "_artifact", artifact
+        ), mock.patch.object(ArtifactRegistry, "_publish_immutable", publish):
+            yield
+
+    def test_torn_publication_of_any_stage_artifact_is_continued(self) -> None:
+        for position in (1, 2):
+            for look_first in (False, True):
+                with self.subTest(position=position, look_first=look_first):
+                    run_id = self.orchestrator.start()["run_id"]
+                    with self.torn_publication("CALIBRATE", position):
+                        with self.assertRaises(_Killed):
+                            self.fresh("resume", run_id).resume(run_id)
+                    if look_first and position == 2:
+                        self.assert_pending(run_id)
+                    self.interrupt(run_id, "CHARTER", "before event")
+                    self.assertEqual(
+                        self.manifest(run_id)["current_state"], "CHARTER"
+                    )
+
+    def test_rubric_adopted_before_a_second_kill_is_still_recognized(self) -> None:
+        run_id = self.orchestrator.start()["run_id"]
+        self.advance_to(run_id, "AUDIT")
+        self.interrupt(run_id, "AUDIT", "before rubric event")
+        self.interrupt(run_id, "AUDIT", "after event")
+        self.assertEqual(self.manifest(run_id)["current_state"], "AUDIT")
+        self.assert_pending(run_id)
+        self.interrupt(run_id, "RELEASE", "after event")
+        self.assert_pending(run_id)
+        result = self.fresh("resume", run_id).resume(run_id)
+        self.assertEqual(result["terminal_state"], "READY_FOR_HUMAN_REVIEW")
+        self.assertEqual(self.orchestrator.verify(run_id)["status"], "PASS")
+
+    def test_killed_package_command_is_continued(self) -> None:
+        run_id = self.orchestrator.start()["run_id"]
+        self.advance_to(run_id, "RELEASE")
+        with kill("RELEASE", "after event"), self.assertRaises(_Killed):
+            self.fresh("package", run_id).package(run_id)
+        self.assert_pending(run_id)
+        result = self.fresh("resume", run_id).resume(run_id)
+        self.assertEqual(result["terminal_state"], "READY_FOR_HUMAN_REVIEW")
+
+    def test_committed_event_with_forged_evidence_stops_security(self) -> None:
+        real = ScientistOneOrchestrator._artifact
+        for state, name in (
+            ("CHARTER", "research_charter"),
+            ("IDEATE", "hypothesis_set"),
+        ):
+            def forge(self, manifest, logical_type, payload, *, target=name, **kwargs):
+                if logical_type == target:
+                    payload = {**payload, "forged": True}
+                return real(self, manifest, logical_type, payload, **kwargs)
+
+            with self.subTest(state=state):
+                run_id = self.orchestrator.start()["run_id"]
+                self.advance_to(run_id, state)
+                with mock.patch.object(ScientistOneOrchestrator, "_artifact", forge):
+                    self.interrupt(run_id, state, "after event")
+                result = self.fresh("resume", run_id).resume(run_id)
+                self.assertEqual(result["terminal_state"], "STOP_SECURITY")
+                self.assertEqual(self.recoveries(run_id), [])
+
+    def test_committed_preflight_still_needs_the_live_host(self) -> None:
+        run_id = self.orchestrator.start()["run_id"]
+        self.advance_to(run_id, "PREFLIGHT")
+        self.interrupt(run_id, "PREFLIGHT", "after event")
+        before = self.manifest(run_id)
+        events = self.events(run_id)
+        for action, reason in (
+            (ResourceAction.PAUSE, "SEVERE_MEMORY_PRESSURE"),
+            (ResourceAction.STOP_BUDGET, "DISK_RESERVE_BREACH"),
+        ):
+            with self.decide(action, reason):
+                result = self.fresh("resume", run_id).resume(run_id)
+            self.assertEqual(result["status"], "PAUSE")
+            self.assertEqual(self.manifest(run_id), before)
+            self.assertEqual(self.events(run_id), events)
+        self.interrupt(run_id, "IDEATE", "before event")
+        self.assertEqual(
+            self.recoveries(run_id)[0]["content_basis"], "LIVE_PREFLIGHT_CHECKED"
+        )
+
+    def test_unanswered_host_probe_pauses_instead_of_stopping(self) -> None:
+        run_id = self.orchestrator.start()["run_id"]
+        self.advance_to(run_id, "PREFLIGHT")
+        self.interrupt(run_id, "PREFLIGHT", "before event")
+        before = self.manifest(run_id)
+        collect = kernel.HardwareProfiler.collect
+
+        def silent(profiler):
+            profile = collect(profiler)
+            return replace(
+                profile,
+                physical_cpu_count=replace(
+                    profile.physical_cpu_count, value=None, status="ERROR"
+                ),
+            )
+
+        with mock.patch.object(kernel.HardwareProfiler, "collect", silent):
+            result = self.fresh("resume", run_id).resume(run_id)
+            self.assertEqual(result["status"], "PAUSE")
+            self.assertEqual(
+                result["resource_decision"]["reasons"], ["HOST_IDENTITY_UNAVAILABLE"]
+            )
+            with self.decide(ResourceAction.PAUSE, "SEVERE_MEMORY_PRESSURE"):
+                result = self.fresh("resume", run_id).resume(run_id)
+            self.assertEqual(result["status"], "PAUSE")
+        self.assertEqual(self.manifest(run_id), before)
+        self.interrupt(run_id, "IDEATE", "before event")
+
 
 if __name__ == "__main__":
     unittest.main()
