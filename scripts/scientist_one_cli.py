@@ -972,14 +972,24 @@ class _StagedEvidence:
         self.descriptor = self.reports_fd = self.root_fd = -1
 
 
-def _prepare_evidence_destination(root: Path, target_name: str) -> None:
-    """Prove the report can be staged before any expensive evidence work."""
+def _prepare_directory(root: Path, relative: str) -> Path:
+    """Create or reopen one git-ignored working directory without links."""
 
     from scientist_one.errors import PathSecurityError
     from scientist_one.security import secure_directory
 
     try:
-        reports = secure_directory(root, "reports", create=True)
+        return secure_directory(root, relative, create=True)
+    except (OSError, PathSecurityError) as exc:
+        _fail(f"{relative} directory is unavailable or unsafe: {exc}")
+    raise AssertionError("refusal unexpectedly returned")
+
+
+def _prepare_evidence_destination(root: Path, target_name: str) -> None:
+    """Prove the report can be staged before any expensive evidence work."""
+
+    reports = _prepare_directory(root, "reports")
+    try:
         try:
             existing = os.stat(reports / target_name, follow_symlinks=False)
         except FileNotFoundError:
@@ -988,8 +998,8 @@ def _prepare_evidence_destination(root: Path, target_name: str) -> None:
             if not stat.S_ISREG(existing.st_mode):
                 _fail(f"evidence report target is not a regular file: {target_name}")
         _StagedEvidence(root, target_name, b"").close()
-    except (OSError, PathSecurityError) as exc:
-        _fail(f"reports directory is unavailable or unsafe: {exc}")
+    except OSError as exc:
+        _fail(f"reports directory cannot hold {target_name}: {exc}")
 
 
 def _attestation_payload(
@@ -1470,6 +1480,9 @@ def _run_test_suite(
         _fail("Scientist-One test capability existed before evidence dispatch")
     report = root / "reports" / "test_results.json"
     _prepare_evidence_destination(root, report.name)
+    # Several test modules place their temporary roots here. It is git-ignored,
+    # so a fresh clone does not have it.
+    _prepare_directory(root, ".scientist-one-build/tmp")
     # Derive every static inventory now, so a malformed test source refuses the
     # run at its start instead of after the modules which precede it.
     expected_ids_by_module = {

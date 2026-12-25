@@ -274,6 +274,28 @@ class CapturedPackageTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
                 self.assertEqual([path.name for path in (root / "reports").iterdir()], [name])
 
+    def test_fresh_clone_suite_provides_the_ignored_temporary_directory(self):
+        root = self.project('''
+            import tempfile
+            import unittest
+            class ProbeTests(unittest.TestCase):
+                def test_value(self):
+                    with tempfile.TemporaryDirectory(dir=".scientist-one-build/tmp"):
+                        pass
+        ''')
+        self.assertFalse((root / ".scientist-one-build").exists())
+        completed = fixtures._run_launcher(root, "test-suite", timeout=30)
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        elsewhere = root.parent / "outside"
+        elsewhere.mkdir()
+        shutil.rmtree(root / ".scientist-one-build")
+        (root / ".scientist-one-build").symlink_to(elsewhere)
+        completed = fixtures._run_launcher(root, "test-suite", timeout=30)
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn(".scientist-one-build/tmp directory is unavailable or unsafe",
+                      completed.stderr)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
     def test_unusable_report_destination_is_refused_before_any_work(self):
         root = self.project('''
             from pathlib import Path

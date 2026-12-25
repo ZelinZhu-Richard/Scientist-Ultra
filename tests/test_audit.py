@@ -27,6 +27,10 @@ TMP = ROOT / ".scientist-one-build" / "tmp"
 
 
 class AuditTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Git-ignored, so a fresh clone does not have it.
+        TMP.mkdir(parents=True, exist_ok=True)
+
     def test_private_gateway_trust_root_is_absent_from_audit_inventory(self) -> None:
         with tempfile.TemporaryDirectory(dir=TMP) as directory:
             root = Path(directory)
