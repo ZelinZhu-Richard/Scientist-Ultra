@@ -61,6 +61,7 @@ class CapturedPackageTests(unittest.TestCase):
             '    total_bytes = 0\n'
             '    findings = ()\n'
             '    lockfiles = ()\n'
+            '    unresolved_finding_count = 0\n'
             '    def as_json(self): return "{}"\n'
             'def audit_project(root):\n'
             '    assert not any(n == "tests" or n.startswith("tests.") for n in sys.modules)\n'
