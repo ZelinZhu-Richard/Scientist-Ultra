@@ -892,6 +892,82 @@ class InterruptedTransitionTests(SyntheticRunTests):
         self.assertEqual(self.manifest(run_id), before)
         self.interrupt(run_id, "IDEATE", "before event")
 
+    def test_probe_that_failed_before_the_kill_is_not_a_different_host(self) -> None:
+        collect = kernel.HardwareProfiler.collect
+
+        def silent(profiler):
+            profile = collect(profiler)
+            return replace(
+                profile,
+                physical_cpu_count=replace(
+                    profile.physical_cpu_count, value=None, status="ERROR"
+                ),
+            )
+
+        for point in ("before event", "after event"):
+            with self.subTest(point=point):
+                run_id = self.orchestrator.start()["run_id"]
+                self.advance_to(run_id, "PREFLIGHT")
+                with mock.patch.object(kernel.HardwareProfiler, "collect", silent):
+                    self.interrupt(run_id, "PREFLIGHT", point)
+                self.interrupt(run_id, "IDEATE", "before event")
+                self.assertEqual(self.manifest(run_id)["current_state"], "IDEATE")
+
+    def test_committed_refusal_is_kept_without_repeating_its_stage(self) -> None:
+        real = ScientistOneOrchestrator.verify
+
+        def refuse(orchestrator, run_id):
+            return {**real(orchestrator, run_id), "status": "FAIL"}
+
+        for state in ("CHARTER", "PREFLIGHT", "DISCOVER"):
+            with self.subTest(state=state):
+                run_id = self.orchestrator.start()["run_id"]
+                self.advance_to(run_id, state)
+                with mock.patch.object(ScientistOneOrchestrator, "verify", refuse):
+                    self.interrupt(run_id, state, "after event")
+                registry = ArtifactRegistry(
+                    self.root, Path("runs") / run_id / "registry"
+                )
+                records = registry.list_records()
+                events = self.events(run_id)
+                self.assertEqual(
+                    events[-1].requested_state_after.value, "STOP_SECURITY"
+                )
+                result = self.fresh("resume", run_id).resume(run_id)
+                self.assertEqual(result["terminal_state"], "STOP_SECURITY")
+                self.assertEqual(registry.list_records(), records)
+                self.assertEqual(self.events(run_id), events)
+                self.assertEqual(self.orchestrator.verify(run_id)["status"], "PASS")
+
+    def test_recheck_of_a_committed_step_never_adds_evidence(self) -> None:
+        run_id = self.orchestrator.start()["run_id"]
+        self.advance_to(run_id, "CHARTER")
+        self.interrupt(run_id, "CHARTER", "after event")
+        fresh = self.fresh("resume", run_id)
+        manifest = self.manifest(run_id)
+        interrupted = fresh._interrupted_transition(manifest)
+        self.assertEqual(len(interrupted["events"]), 1)
+        registry, _ = self.frozen_record(run_id, "research_charter")
+        tree = lambda: sorted(  # noqa: E731
+            str(path) for path in (self.root / "runs" / run_id).rglob("*")
+        )
+        records, files = registry.list_records(), tree()
+        artifact = ScientistOneOrchestrator._artifact
+
+        def changed(orchestrator, manifest, logical_type, payload, **kwargs):
+            return artifact(
+                orchestrator, manifest, logical_type, {**payload, "extra": 1}, **kwargs
+            )
+
+        with mock.patch.object(
+            ScientistOneOrchestrator, "_artifact", changed
+        ), self.assertRaisesRegex(
+            kernel._InterruptedEvidenceMismatch, "committed step has no"
+        ):
+            fresh._recheck_committed_stage(manifest, interrupted)
+        self.assertEqual(registry.list_records(), records)
+        self.assertEqual(tree(), files)
+
     def test_failed_registry_recovery_refuses_the_whole_command(self) -> None:
         run_id = self.orchestrator.start()["run_id"]
         with self.torn_publication("CALIBRATE", 2), self.assertRaises(_Killed):

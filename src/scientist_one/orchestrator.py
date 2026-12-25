@@ -183,6 +183,7 @@ _INTERRUPTED_REDERIVED_STAGES = frozenset({
     "CALIBRATE", "CHARTER", "GROUND", "PROTOCOL", "PREFLIGHT", "IDEATE",
     "DISCOVER", "CLAIMS", "WRITE", "AUDIT",
 })
+_RECOVERY_REFUSED_REASON = "recovery validation refused continuation"
 _RUBRIC_ADMISSION_REASON = (
     "freeze exact paper-readiness rubric before R-check authority"
 )
@@ -6227,6 +6228,7 @@ class ScientistOneOrchestrator:
     def _artifact(self, manifest: dict[str, Any], logical_type: str, payload: Any, *, creator: str, parents: Sequence[str] = ()) -> dict[str, Any]:
         data = _canonical_bytes(payload)
         digest = _sha256(data)
+        command = self._producing_command(manifest, logical_type, digest)
         stage = str(manifest["current_state"]).lower()
         directory = _secure_directory(self.root, Path("runs") / str(manifest["run_id"]) / "artifacts" / stage, create=True)
         filename = f"{logical_type}-{digest[:20]}.json"
@@ -6240,7 +6242,6 @@ class ScientistOneOrchestrator:
             )
         except PathSecurityError as exc:
             raise OrchestrationError("immutable artifact publication failed") from exc
-        command = self._producing_command(manifest, logical_type, digest)
         registry_record = self._registry(str(manifest["run_id"])).put_bytes(
             data,
             logical_type=logical_type,
@@ -6342,6 +6343,7 @@ class ScientistOneOrchestrator:
                 "generated artifact differs from its in-memory deterministic rendering"
             )
         digest = _sha256(data)
+        command = self._producing_command(manifest, logical_type, digest)
         directory = _secure_directory(self.root, Path("runs") / str(manifest["run_id"]) / "artifacts" / str(manifest["current_state"]).lower(), create=True)
         suffix = relative.suffix or ".bin"
         destination = directory / f"{logical_type}-{digest[:20]}{suffix}"
@@ -6354,7 +6356,6 @@ class ScientistOneOrchestrator:
             )
         except PathSecurityError as exc:
             raise OrchestrationError("immutable file artifact publication failed") from exc
-        command = self._producing_command(manifest, logical_type, digest)
         registry_record = self._registry(str(manifest["run_id"])).put_bytes(
             data,
             logical_type=logical_type,
@@ -6549,6 +6550,11 @@ class ScientistOneOrchestrator:
         record = interrupted["records"].get(digest)
         if record is not None:
             return tuple(record.creation_command)
+        if interrupted.get("committed_recheck"):
+            # The event is already in the ledger, so nothing may be added now.
+            raise _InterruptedEvidenceMismatch(
+                f"committed step has no {logical_type} with the re-derived content"
+            )
         if any(
             other.logical_type == logical_type
             for other in interrupted["records"].values()
@@ -7107,6 +7113,8 @@ class ScientistOneOrchestrator:
         a detached projection and must reproduce every record.  PREFLIGHT is
         checked against the live host.  CONFIRM, AUDIT and RELEASE cannot be
         repeated; the recovery receipt says that their content was adopted.
+        A committed stop that the refusal paths decide, not the stage, is kept
+        as it is: it only ends the run.
         """
 
         event = interrupted["events"][0]
@@ -7116,8 +7124,14 @@ class ScientistOneOrchestrator:
             return
         projected = interrupted["projected"]
         closing = destination in TERMINAL_STATES
+        if destination == "STOP_SECURITY" or (
+            destination == "STOP_SCIENTIFIC_INVALIDITY"
+            and self._json_artifact_payload(projected, "terminal_report").get("reason")
+            == _RECOVERY_REFUSED_REASON
+        ):
+            return
         previous = self._interrupted_evidence
-        self._interrupted_evidence = dict(interrupted)
+        self._interrupted_evidence = {**interrupted, "committed_recheck": True}
         try:
             if source == "PREFLIGHT":
                 live = self.preflight()
@@ -7257,11 +7271,14 @@ class ScientistOneOrchestrator:
                 profile.get(name) if isinstance(profile.get(name), dict) else {}
                 for profile in (payload["hardware_profile"], observed["hardware_profile"])
             )
+            if saved.get("status") != "AVAILABLE" and saved.get("value") is None:
+                # Nothing was observed then, so nothing can disagree now, and
+                # waiting could never supply it.
+                continue
             if now.get("status") != "AVAILABLE":
                 # A busy host can fail to answer.  That is no evidence of a
                 # different host, and it is no agreement either.
-                if saved.get("status") == "AVAILABLE":
-                    unknown.append(name)
+                unknown.append(name)
             elif saved.get("value") != now.get("value"):
                 # Two probes can round one fact differently, so only the same
                 # probe can prove a difference.
@@ -13243,7 +13260,7 @@ class ScientistOneOrchestrator:
             self._queue_terminal(
                 manifest,
                 destination,
-                "recovery validation refused continuation",
+                _RECOVERY_REFUSED_REASON,
                 evidence={"recovery": recovery.to_dict()},
             )
             self._transition_terminal(manifest)
