@@ -52,9 +52,13 @@ from .evaluators import (
     Evaluation,
     EvaluatorClass,
     REQUIRED_R_AUTHORITIES,
+    R_CHECK_AUTHORITY_BUNDLE_SCHEMA_VERSION,
+    R_CHECK_AUTHORITY_SCHEMA_VERSION,
     RCheck,
     register_r_check_authority,
     register_r_check_authority_bundle,
+    resolve_r_check_authority,
+    resolve_r_check_authority_bundle,
 )
 from .holdout import ConfirmatoryEvaluatorSpec, SimulatedHoldoutCustody
 from .ledger import MAX_LEDGER_BYTES, MAX_LEDGER_EVENTS, EventLedger, LedgerEvent
@@ -193,6 +197,16 @@ _INTERRUPTED_MIRROR_SUFFIXES = {
     "text/csv": ".csv",
     "text/markdown": ".md",
 }
+# Host facts that cannot change while one run is interrupted.  Load, free
+# space, clocks and probe details can, so they are never compared.
+_PREFLIGHT_IDENTITY_PROBES = (
+    "architecture", "logical_cpu_count", "physical_cpu_count",
+    "physical_memory_bytes",
+)
+_PREFLIGHT_CONFIGURATION_FIELDS = (
+    "resource_config_sha256", "resource_controller_config_sha256",
+    "configuration_inventory_aggregate_sha256",
+)
 _PREFLIGHT_REPORT_FIELDS = {
     "schema_version", "status", "offline", "network_probe_performed",
     "hardware_profile", "device_selection", "resource_decision",
@@ -6548,15 +6562,27 @@ class ScientistOneOrchestrator:
                 "unrecorded evidence was not produced by its stage: "
                 + ", ".join(foreign)
             )
+        # A host observation cannot be repeated byte for byte.  Say so instead
+        # of claiming that it was re-derived.
+        adopted = any(item.logical_type == "preflight_report" for item in records)
         return {
             "schema_version": _INTERRUPTED_RECOVERY_SCHEMA,
-            "kind": "UNRECORDED_STAGE_EVIDENCE_REDERIVED",
+            "kind": (
+                "UNRECORDED_STAGE_EVIDENCE_ADOPTED_NOT_REDERIVED"
+                if adopted
+                else "UNRECORDED_STAGE_EVIDENCE_REDERIVED"
+            ),
             "source_state": manifest["current_state"],
             "artifacts": [
                 {
                     "logical_type": item.logical_type,
                     "sha256": item.sha256,
                     "registry_record_hash": item.record_hash,
+                    "basis": (
+                        "ADOPTED_AFTER_LIVE_PREFLIGHT"
+                        if item.logical_type == "preflight_report"
+                        else "REDERIVED"
+                    ),
                 }
                 for item in records
             ],
@@ -6648,6 +6674,9 @@ class ScientistOneOrchestrator:
             return None
         if self._external_checkpoint_conflict_report(manifest) is not None:
             return None
+        rubric = manifest["artifacts"].get("paper_readiness_rubric")
+        if rubric is not None and rubric["sha256"] != self._configured_rubric_sha256():
+            return None
         projected: dict[str, Any] | None = copy.deepcopy(dict(manifest))
         if events:
             projected = self._project_interrupted_events(projected, events, records)
@@ -6677,9 +6706,9 @@ class ScientistOneOrchestrator:
             "r_check_authority",
             "r_check_authority_bundle",
         }:
-            # These registrars own their provenance; the stage re-registers
-            # each one and binds it by record hash.
-            return True
+            return self._expected_registrar_evidence(
+                record, str(manifest["run_id"])
+            )
         if (
             name != "terminal_report"
             and name not in TRANSITION_CONTRACTS[state].required_artifact_types
@@ -6698,6 +6727,62 @@ class ScientistOneOrchestrator:
                 record.creation_command, run_id=str(manifest["run_id"])
             )
         )
+
+    def _expected_registrar_evidence(
+        self, record: ArtifactRecord, run_id: str
+    ) -> bool:
+        """Accept only the exact provenance and content its registrar writes."""
+
+        name = record.logical_type
+        if record.validation_result != "PASS" or record.frozen is not True:
+            return False
+        if record.mime_type != "application/json":
+            return False
+        if name == "paper_readiness_rubric":
+            return (
+                record.origin == "frozen paper-readiness rubric authority"
+                and record.creator_role is Role.PROTOCOL_DESIGNER
+                and tuple(record.creation_command)
+                == ("scientist-one", "freeze-paper-readiness-rubric")
+                and record.schema_version == "paper-readiness-rubric/v1"
+                and not record.parent_artifacts
+                and record.sha256 == self._configured_rubric_sha256()
+            )
+        registry = self._registry(run_id)
+        ledger = EventLedger(self.root, Path("runs") / run_id / "events.jsonl")
+        if name == "r_check_authority_bundle":
+            if (
+                record.origin != f"exact R0-R7 authority bundle for {run_id}"
+                or record.creator_role is not Role.ORCHESTRATOR
+                or tuple(record.creation_command)
+                != ("scientist-one", "bundle-r-check-authorities")
+                or record.schema_version != R_CHECK_AUTHORITY_BUNDLE_SCHEMA_VERSION
+            ):
+                return False
+            resolve_r_check_authority_bundle(
+                registry, ledger, bundle_artifact_sha256=record.sha256, run_id=run_id
+            )
+            return True
+        value = safe_json_loads(registry.get_bytes(record.sha256))
+        check = RCheck(value["r_check"])
+        evaluator_class = EvaluatorClass(value["evaluator_class"])
+        if (
+            evaluator_class not in REQUIRED_R_AUTHORITIES[check]
+            or record.origin
+            != (
+                "fresh registry-and-ledger R-check authority for "
+                f"{run_id}:{check.value}:{evaluator_class.value}"
+            )
+            or record.creator_role.value != value["actor_role"]
+            or tuple(record.creation_command)
+            != ("scientist-one", "resolve-r-check-authority")
+            or record.schema_version != R_CHECK_AUTHORITY_SCHEMA_VERSION
+        ):
+            return False
+        resolve_r_check_authority(
+            registry, ledger, authority_artifact_sha256=record.sha256, run_id=run_id
+        )
+        return True
 
     def _bind_unrecorded_evidence(
         self, manifest: dict[str, Any], record: ArtifactRecord
@@ -6880,6 +6965,19 @@ class ScientistOneOrchestrator:
             manifest["outcome"] = destination if closing else "COMPLETE_DEMO_ONLY"
         # Projection-only fields that the stage derives from its own evidence.
         added = {record.logical_type for record in records.values()}
+        if "preflight_report" in added:
+            # The gate decision is already committed.  Its configuration must
+            # be the one this run froze, and only a PASS may have continued;
+            # a stop may also come from the live check on an earlier resume.
+            report = self._checked_preflight_report(
+                self._json_artifact_payload(manifest, "preflight_report")
+            )
+            if (
+                report["configuration_inventory_aggregate_sha256"]
+                != manifest["configuration_sha256"]
+                or (not closing and report["status"] != "PASS")
+            ):
+                return False
         if "frozen_protocol" in added:
             study = _synthetic_study(str(manifest["run_id"]))
             protocol = self._json_artifact_payload(manifest, "frozen_protocol")
@@ -6962,13 +7060,42 @@ class ScientistOneOrchestrator:
             self._finalize_package_envelope(projected)
         return projected
 
-    def _interrupted_preflight_report(
-        self, manifest: Mapping[str, Any]
-    ) -> dict[str, Any] | None:
-        """Reuse the one observation an interrupted PREFLIGHT already froze.
+    @staticmethod
+    def _checked_preflight_report(payload: Any) -> dict[str, Any]:
+        """Check the closed shape and internal consistency of a saved report."""
 
-        Hardware and load cannot be observed twice with identical bytes. Work
-        is still admitted later by its own live resource decision.
+        decision = payload.get("resource_decision") if isinstance(payload, dict) else None
+        action = decision.get("action") if isinstance(decision, dict) else None
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != _PREFLIGHT_REPORT_FIELDS
+            or payload["schema_version"] != SCHEMA_VERSION
+            or payload["offline"] is not True
+            or payload["network_probe_performed"] is not False
+            or payload["external_integrations"] != "INTERFACES_AND_FIXTURES_ONLY"
+            or not isinstance(payload["hardware_profile"], dict)
+            or not isinstance(decision, dict)
+            or not isinstance(decision.get("reasons"), list)
+            or payload["status"]
+            != (
+                "PASS"
+                if action in {"CONTINUE", "CHECKPOINT"}
+                and decision.get("accept_new_work") is True
+                else action
+            )
+        ):
+            raise _InterruptedEvidenceMismatch("preflight evidence is malformed")
+        return payload
+
+    def _interrupted_preflight_report(
+        self, manifest: Mapping[str, Any], live: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Return the observation an interrupted PREFLIGHT froze, if any.
+
+        Hardware load cannot be observed twice with identical bytes, so this
+        record can only be adopted.  It is never authority for new work: the
+        caller also gates on ``live``, and every field that cannot change
+        between the two observations must agree.
         """
 
         interrupted = self._active_interruption(str(manifest["run_id"]))
@@ -6981,29 +7108,30 @@ class ScientistOneOrchestrator:
             return None
         if len(found) != 1:
             raise _InterruptedEvidenceMismatch("preflight evidence is ambiguous")
-        payload = safe_json_loads(
-            self._registry(str(manifest["run_id"])).get_bytes(found[0].sha256)
-        )
-        decision = payload.get("resource_decision") if isinstance(payload, dict) else None
-        action = decision.get("action") if isinstance(decision, dict) else None
-        if (
-            not isinstance(payload, dict)
-            or set(payload) != _PREFLIGHT_REPORT_FIELDS
-            or payload["schema_version"] != SCHEMA_VERSION
-            or payload["offline"] is not True
-            or payload["network_probe_performed"] is not False
-            or payload["external_integrations"] != "INTERFACES_AND_FIXTURES_ONLY"
-            or not isinstance(decision, dict)
-            or not isinstance(decision.get("reasons"), list)
-            or payload["status"]
-            != (
-                "PASS"
-                if action in {"CONTINUE", "CHECKPOINT"}
-                and decision.get("accept_new_work") is True
-                else action
+        payload = self._checked_preflight_report(
+            safe_json_loads(
+                self._registry(str(manifest["run_id"])).get_bytes(found[0].sha256)
             )
-        ):
-            raise _InterruptedEvidenceMismatch("preflight evidence is malformed")
+        )
+        # Compare what would be written, not in-memory tuples and enums.
+        observed = safe_json_loads(canonical_json_bytes(live))
+        saved_profile = payload["hardware_profile"]
+        live_profile = observed["hardware_profile"]
+        different = [
+            name
+            for name in (*_PREFLIGHT_CONFIGURATION_FIELDS, "device_selection")
+            if payload[name] != observed[name]
+        ]
+        different.extend(
+            name
+            for name in _PREFLIGHT_IDENTITY_PROBES
+            if saved_profile.get(name) != live_profile.get(name)
+        )
+        if different:
+            raise _InterruptedEvidenceMismatch(
+                "preflight evidence differs from the live host or configuration: "
+                + ", ".join(different)
+            )
         return payload
 
     def _checkpoint(self, manifest: dict[str, Any]) -> None:
@@ -10392,9 +10520,11 @@ class ScientistOneOrchestrator:
         self._evaluate(manifest, "E2:PROTOCOL", EvaluatorClass.E2, Role.SCIENTIFIC_REVIEWER, ("frozen_protocol",), (RCheck.R1,), producer=Role.PROTOCOL_DESIGNER)
 
     def _handler_preflight(self, manifest: dict[str, Any]) -> None:
-        payload = self._interrupted_preflight_report(manifest)
-        if payload is None:
-            payload = self.preflight()
+        # The live check always runs and always gates.  An interrupted record can
+        # add a refusal, but can never replace this decision.
+        live = self.preflight()
+        adopted = self._interrupted_preflight_report(manifest, live)
+        payload = live
         frozen_configuration = self._json_artifact_payload(
             manifest, "frozen_configuration_inventory"
         )
@@ -10428,22 +10558,34 @@ class ScientistOneOrchestrator:
             and reasons <= _TRANSIENT_PAUSE_REASONS
         ):
             raise _PreflightPaused(decision)
+        if adopted is not None:
+            payload = adopted
         self._artifact(
             manifest,
             "preflight_report",
             payload,
             creator=Role.ORCHESTRATOR.value,
         )
-        if payload["status"] != "PASS":
+        if payload["status"] != "PASS" or live["status"] != "PASS":
+            evidence = {
+                "resource_action": payload["status"],
+                "resource_decision": payload["resource_decision"],
+                "preflight_report_sha256": manifest["artifacts"]["preflight_report"]["sha256"],
+            }
+            if payload["status"] == "PASS":
+                # Only the live check refused.  Measured values stay out, so
+                # that this report can itself be re-derived after a kill.
+                evidence["resource_action"] = live["status"]
+                evidence["resource_decision"] = {
+                    "action": live["resource_decision"]["action"],
+                    "reasons": sorted(live["resource_decision"]["reasons"]),
+                    "observation": "LIVE_ON_RESUME",
+                }
             self._queue_terminal(
                 manifest,
                 "STOP_BUDGET",
                 "preflight resource controller refused new work",
-                evidence={
-                    "resource_action": payload["status"],
-                    "resource_decision": payload["resource_decision"],
-                    "preflight_report_sha256": manifest["artifacts"]["preflight_report"]["sha256"],
-                },
+                evidence=evidence,
             )
             return
         self._evaluate(manifest, "E0:PREFLIGHT", EvaluatorClass.E0, Role.ORCHESTRATOR, ("preflight_report",), (RCheck.R0, RCheck.R2))
@@ -11849,12 +11991,7 @@ class ScientistOneOrchestrator:
         }
         return result
 
-    def _admit_readiness_rubric(self, manifest: dict[str, Any]) -> bool:
-        """Freeze and ledger the rubric once; return whether it was new."""
-
-        run_id = str(manifest["run_id"])
-        if "paper_readiness_rubric" in manifest["artifacts"]:
-            return False
+    def _configured_rubric_bytes(self) -> bytes:
         rubric_bytes = read_confined_bytes(
             self.root,
             "configs/paper_readiness_rubric.json",
@@ -11863,6 +12000,27 @@ class ScientistOneOrchestrator:
         )
         if rubric_bytes is None:
             raise OrchestrationError("readiness rubric disappeared")
+        return rubric_bytes
+
+    def _configured_rubric_sha256(self) -> str:
+        return _sha256(self._configured_rubric_bytes())
+
+    def _admit_readiness_rubric(self, manifest: dict[str, Any]) -> bool:
+        """Freeze and ledger the rubric once; return whether it was new.
+
+        An already admitted rubric is compared with the configuration on every
+        entry, so a changed file can never pair with an older admission.
+        """
+
+        run_id = str(manifest["run_id"])
+        rubric_bytes = self._configured_rubric_bytes()
+        bound = manifest["artifacts"].get("paper_readiness_rubric")
+        if bound is not None:
+            if bound["sha256"] != _sha256(rubric_bytes):
+                raise _InterruptedEvidenceMismatch(
+                    "configured readiness rubric differs from the admitted rubric"
+                )
+            return False
         ledger = EventLedger(self.root, Path("runs") / run_id / "events.jsonl")
         rubric_record = register_frozen_readiness_rubric(
             self._registry(run_id), rubric_bytes

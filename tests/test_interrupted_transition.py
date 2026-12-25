@@ -8,6 +8,7 @@ authority; no private receipt of the real workspace is read.
 from __future__ import annotations
 
 import contextlib
+import copy
 from dataclasses import replace
 import json
 import os
@@ -127,7 +128,6 @@ class SyntheticRunTests(unittest.TestCase):
         return ledger.assert_valid().events
 
 
-class PreflightPauseTests(SyntheticRunTests):
     def decide(self, action: ResourceAction, *reasons: str):
         def refuse(controller, *args, **kwargs):
             return replace(
@@ -142,6 +142,8 @@ class PreflightPauseTests(SyntheticRunTests):
 
         return mock.patch.object(ResourceController, "evaluate", refuse)
 
+
+class PreflightPauseTests(SyntheticRunTests):
     def test_temporary_host_pressure_pauses_and_later_resumes(self) -> None:
         run_id = self.orchestrator.start()["run_id"]
         self.advance_to(run_id, "PREFLIGHT")
@@ -339,7 +341,7 @@ class InterruptedTransitionTests(SyntheticRunTests):
                 "COMMITTED_EVENT_ROLLED_FORWARD",
                 "COMMITTED_EVENT_ROLLED_FORWARD",
                 "COMMITTED_EVENT_ROLLED_FORWARD",
-                "UNRECORDED_STAGE_EVIDENCE_REDERIVED",
+                "UNRECORDED_STAGE_EVIDENCE_ADOPTED_NOT_REDERIVED",
                 "COMMITTED_EVENT_ROLLED_FORWARD",
                 "UNRECORDED_STAGE_EVIDENCE_REDERIVED",
                 "UNRECORDED_STAGE_EVIDENCE_REDERIVED",
@@ -575,6 +577,179 @@ class InterruptedTransitionTests(SyntheticRunTests):
         result = self.fresh("resume", run_id).resume(run_id)
         self.assertEqual(result["current_state"], "STOP_SECURITY")
         self.assertEqual(self.recoveries(run_id), [])
+
+
+    def frozen_record(self, run_id: str, logical_type: str):
+        registry = ArtifactRegistry(self.root, Path("runs") / run_id / "registry")
+        return registry, next(
+            item for item in registry.list_records() if item.logical_type == logical_type
+        )
+
+    def plant_preflight(self, run_id: str, change=lambda report: None) -> None:
+        """Register a well-formed PASS report that no PREFLIGHT process wrote."""
+
+        report = json.loads(json.dumps(self.orchestrator.preflight()))
+        self.assertEqual(report["status"], "PASS")
+        change(report)
+        ArtifactRegistry(self.root, Path("runs") / run_id / "registry").put_bytes(
+            kernel._canonical_bytes(report),
+            logical_type="preflight_report",
+            origin="Scientist-One built-in offline workflow",
+            creator_role=Role.ORCHESTRATOR,
+            creation_command=self.orchestrator.command_context,
+            mime_type="application/json",
+            created_at=self.manifest(run_id)["created_at"],
+        )
+
+    def test_saved_preflight_never_replaces_the_live_decision(self) -> None:
+        run_id = self.orchestrator.start()["run_id"]
+        self.advance_to(run_id, "PREFLIGHT")
+        self.plant_preflight(run_id)
+        self.assert_pending(run_id)
+        before = self.manifest(run_id)
+        with self.decide(ResourceAction.PAUSE, "SEVERE_MEMORY_PRESSURE"):
+            result = self.fresh("resume", run_id).resume(run_id)
+        self.assertEqual(result["status"], "PAUSE")
+        self.assertEqual(result["current_state"], "PREFLIGHT")
+        self.assertEqual(self.manifest(run_id), before)
+        with self.decide(ResourceAction.STOP_BUDGET, "DISK_RESERVE_BREACH"):
+            result = self.fresh("resume", run_id).resume(run_id)
+        self.assertEqual(result["terminal_state"], "STOP_BUDGET")
+        registry, record = self.frozen_record(run_id, "terminal_report")
+        evidence = json.loads(registry.get_bytes(record.sha256))["evidence"]
+        self.assertEqual(
+            evidence["resource_decision"],
+            {
+                "action": "STOP_BUDGET",
+                "reasons": ["DISK_RESERVE_BREACH"],
+                "observation": "LIVE_ON_RESUME",
+            },
+        )
+        self.assertEqual(
+            [item["kind"] for item in self.recoveries(run_id)],
+            ["UNRECORDED_STAGE_EVIDENCE_ADOPTED_NOT_REDERIVED"],
+        )
+
+    def test_live_refusal_of_adopted_preflight_survives_another_kill(self) -> None:
+        for point in ("before event", "after event"):
+            with self.subTest(point=point):
+                run_id = self.orchestrator.start()["run_id"]
+                self.advance_to(run_id, "PREFLIGHT")
+                self.interrupt(run_id, "PREFLIGHT", "before event")
+                with self.decide(ResourceAction.STOP_BUDGET, "DISK_RESERVE_BREACH"):
+                    self.interrupt(run_id, "PREFLIGHT", point)
+                    self.assert_pending(run_id)
+                    result = self.fresh("resume", run_id).resume(run_id)
+                self.assertEqual(result["terminal_state"], "STOP_BUDGET")
+                self.assertEqual(self.orchestrator.verify(run_id)["status"], "PASS")
+
+    def test_saved_refusal_is_not_cleared_by_a_better_live_host(self) -> None:
+        run_id = self.orchestrator.start()["run_id"]
+        self.advance_to(run_id, "PREFLIGHT")
+        with self.decide(ResourceAction.STOP_BUDGET, "DISK_RESERVE_BREACH"):
+            self.interrupt(run_id, "PREFLIGHT", "before event")
+        self.assert_pending(run_id)
+        result = self.fresh("resume", run_id).resume(run_id)
+        self.assertEqual(result["terminal_state"], "STOP_BUDGET")
+
+    def test_foreign_preflight_configuration_or_host_stops_security(self) -> None:
+        def field(name):
+            return lambda report: report.__setitem__(name, "0" * 64)
+
+        def memory(report):
+            report["hardware_profile"]["physical_memory_bytes"]["value"] = 1
+
+        def device(report):
+            report["device_selection"]["selected"] = "other"
+
+        for change in (
+            field("resource_config_sha256"),
+            field("resource_controller_config_sha256"),
+            field("configuration_inventory_aggregate_sha256"),
+            memory,
+            device,
+        ):
+            with self.subTest(change=change):
+                run_id = self.orchestrator.start()["run_id"]
+                self.advance_to(run_id, "PREFLIGHT")
+                self.plant_preflight(run_id, change)
+                result = self.fresh("resume", run_id).resume(run_id)
+                self.assertEqual(result["current_state"], "STOP_SECURITY")
+                self.assertEqual(self.recoveries(run_id), [])
+
+    def test_changed_rubric_never_pairs_with_an_older_admission(self) -> None:
+        path = self.root / "configs/paper_readiness_rubric.json"
+        original = path.read_bytes()
+        run_id = self.orchestrator.start()["run_id"]
+        self.advance_to(run_id, "AUDIT")
+        for point in ("before rubric event", "after rubric event", "before event"):
+            with self.subTest(point=point):
+                self.interrupt(run_id, "AUDIT", point)
+                self.assert_pending(run_id)
+                path.write_bytes(original + b"\n")
+                try:
+                    self.assertNotEqual(
+                        self.status_name(run_id), "INTERRUPTED_TRANSITION_PENDING"
+                    )
+                    # Ask the owner itself, without the configuration inventory
+                    # check that also refuses this change.
+                    manifest = self.manifest(run_id)
+                    if "paper_readiness_rubric" in manifest["artifacts"]:
+                        with self.assertRaisesRegex(
+                            kernel.OrchestrationError, "differs from the admitted"
+                        ):
+                            self.orchestrator._admit_readiness_rubric(manifest)
+                    else:
+                        _, record = self.frozen_record(
+                            run_id, "paper_readiness_rubric"
+                        )
+                        self.assertFalse(
+                            self.orchestrator._expected_unrecorded_evidence(
+                                manifest, record
+                            )
+                        )
+                finally:
+                    path.write_bytes(original)
+        path.write_bytes(original + b"\n")
+        self.assert_security_stop(run_id)
+
+    def test_foreign_audit_authorities_stop_security(self) -> None:
+        run_id = self.orchestrator.start()["run_id"]
+        self.advance_to(run_id, "AUDIT")
+        self.interrupt(run_id, "AUDIT", "before event")
+        self.assert_pending(run_id)
+        manifest = self.manifest(run_id)
+        for name in (
+            "paper_readiness_rubric", "r_check_authority", "r_check_authority_bundle",
+        ):
+            _, record = self.frozen_record(run_id, name)
+            self.assertTrue(
+                self.orchestrator._expected_unrecorded_evidence(manifest, record)
+            )
+            for field, value in (
+                ("origin", "elsewhere"),
+                ("creator_role", Role.PAPER_WRITER),
+                ("creation_command", ("python3", "other.py")),
+                ("schema_version", "other/v1"),
+            ):
+                with self.subTest(name=name, field=field):
+                    changed = copy.copy(record)
+                    object.__setattr__(changed, field, value)
+                    self.assertFalse(
+                        self.orchestrator._expected_unrecorded_evidence(
+                            manifest, changed
+                        )
+                    )
+        ArtifactRegistry(self.root, Path("runs") / run_id / "registry").put_bytes(
+            b'{"evaluator_class":"E3","r_check":"R0"}\n',
+            logical_type="r_check_authority",
+            origin="elsewhere",
+            creator_role=Role.ORCHESTRATOR,
+            creation_command=("scientist-one", "resolve-r-check-authority"),
+            schema_version="r-check-authority/v1",
+            mime_type="application/json",
+        )
+        self.assert_security_stop(run_id)
 
 
 if __name__ == "__main__":
