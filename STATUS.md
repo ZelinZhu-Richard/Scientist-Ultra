@@ -39,7 +39,8 @@ not scientific reproduction or crash recovery. The qualified recovered baseline
 is published separately at4762578 with `v0.1.0-recovered-baseline`; main remains
 the bootstrap. Pre-audit architecture is5 scopedPASS/8PARTIAL/1BLOCKED/1PENDING,
 reviewed64020b29; the same four structural checks pass both runtimes510c1181/
-093445be. Final audit remains pending, with AUDIT-001 compatibility triage queued.
+093445be. AUDIT-001 is implemented. Two project audits have run and neither passed:
+545 findings, then40. One further final audit is still planned.
 
 Preserved numerical/CLI follow-up: the independently reviewed permutation correction
 and its 18 focused tests are integrated and pass on Python 3.14.6 and 3.11.15.
@@ -322,7 +323,7 @@ Neither evidence set establishes final vNext acceptance.
 
 ## Hard limitations
 
-- No OS-enforced Local Mac experiment sandbox has been implemented; process isolation by `-I -S -B` is not a substitute.
+- An OS-enforced Local Mac sandbox (Seatbelt: network denied, writes confined to the job folder) exists as an opt-in mode. It is off by default, the pipeline does not use it, and it does not isolate file reads or enforce resource limits. Process isolation by `-I -S -B` is not a substitute.
 - No live literature, provider, or GPU execution has been validated.
 - Credential-bearing live response custody is not implemented (`BLOCKED_LOCAL`), and actual provider/network validation remains `BLOCKED_EXTERNAL`. Credentialless scholarly live routes remain structurally reachable.
 - No proprietary or real research dataset, external novelty review, genuine independent custody, or independent scientific reviewer is available.

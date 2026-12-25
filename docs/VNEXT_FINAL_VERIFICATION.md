@@ -293,13 +293,12 @@ replication or host/scientific approval.
 | Private legacy package | 238 files; ZIP `8cb4cb087225fd004b0de35bf71d332f2f6c44026c4109183829a10582329f32`, envelope `6ad2f9661be3cb6fd2ae1d0beca93b840c9faf876ade7185e660c295208aa96c`; byte-hashed and post-package verificationPASS; never public, E4 required |
 | Recovery/repeated commands | Resume SKIP_COMPLETED/zero replay events. Demo already created the same reproduction/package receipts; later readbacks are not additional studies or actual OS-crash recovery |
 | Qualified history | `codex/recovered-baseline` and `v0.1.0-recovered-baseline` resolve remotely to `4762578f023da4c172c3f3eb69c90bf99950958f`;47 reviewed files,31 recovered inputs,146 reconstructed methods. Main unchanged |
-| Final audit | PENDING last mutation; its result must be reported from `reports/final_audit.json` externally, not anticipated as PASS |
+| Final audit | Not passed. Two audits have run and are preserved as NON-PASS:545 findings, then40. One further final audit is planned after the last mutation; report its result from `reports/final_audit.json`, not anticipated as PASS |
 
-AUDIT-001 is awaiting owner triage: current `git_audit.py::_classify` excludes
-app-managed ref namespaces present in the repository. This predicts fail-closed
-metadata refusal, not an exploit or completed runtime failure. No deletion of
-app history, audit exemption, production change or repair campaign is authorized.
-The already-required audit will retain its actual outcome. This whole-project
+AUDIT-001 (narrow compatibility with the Git formats in this repository) is
+implemented; see [Git audit boundary](GIT_AUDIT_BOUNDARY.md). That change did not
+rerun or clear the preserved NON-PASS audits. The further audit will retain its
+actual outcome. This whole-project
 check is distinct from the scoped outgoing-content checks used for development
 publication. The pre-audit architecture report predates the later qualified tag;
 its pending final-packet row is not retroactively promoted by publication.
