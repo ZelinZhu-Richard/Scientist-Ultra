@@ -76,6 +76,11 @@ MAX_CANONICAL_OBJECT_BYTES = 1024 * 1024
 MAX_TEXT_LENGTH = 32 * 1024
 MAX_SHORT_TEXT_LENGTH = 4 * 1024
 MAX_SEQUENCE_ITEMS = 256
+# One audited Dataset, and therefore every split drawn from it. This matches
+# bounded_mean_inference.MAX_BOUNDED_MEAN_UNITS. The one-MiB source, manifest,
+# usage-review, and claim-review packets are separate bounds, so a Dataset can
+# reach a byte limit before this row limit.
+MAX_SCIENTIFIC_DATASET_UNITS = 4096
 MAX_RELATIONSHIPS = 1024
 MAX_REVISION = 1_000_000
 MAX_CANONICAL_ANCESTRY_DEPTH = 64
@@ -425,7 +430,11 @@ def _utc_timestamp(value: str, label: str) -> str:
 
 
 def _identifier_tuple(
-    value: Any, label: str, *, allow_empty: bool = True
+    value: Any,
+    label: str,
+    *,
+    allow_empty: bool = True,
+    maximum: int = MAX_SEQUENCE_ITEMS,
 ) -> tuple[str, ...]:
     if isinstance(value, (str, bytes)):
         raise ValidationError(f"{label} must be an identifier sequence")
@@ -433,7 +442,7 @@ def _identifier_tuple(
         result = tuple(value)
     except TypeError as exc:
         raise ValidationError(f"{label} must be an identifier sequence") from exc
-    if len(result) > MAX_SEQUENCE_ITEMS or (not allow_empty and not result):
+    if len(result) > maximum or (not allow_empty and not result):
         raise ValidationError(f"{label} has invalid bounded cardinality")
     for item in result:
         validate_identifier(item, label)
@@ -458,14 +467,20 @@ def _text_tuple(value: Any, label: str, *, allow_empty: bool = True) -> tuple[st
     return result
 
 
-def _hash_tuple(value: Any, label: str, *, allow_empty: bool = True) -> tuple[str, ...]:
+def _hash_tuple(
+    value: Any,
+    label: str,
+    *,
+    allow_empty: bool = True,
+    maximum: int = MAX_SEQUENCE_ITEMS,
+) -> tuple[str, ...]:
     if isinstance(value, (str, bytes)):
         raise ValidationError(f"{label} must be a SHA-256 sequence")
     try:
         result = tuple(value)
     except TypeError as exc:
         raise ValidationError(f"{label} must be a SHA-256 sequence") from exc
-    if len(result) > MAX_SEQUENCE_ITEMS or (not allow_empty and not result):
+    if len(result) > maximum or (not allow_empty and not result):
         raise ValidationError(f"{label} has invalid bounded cardinality")
     for item in result:
         validate_sha256(item, label)
@@ -970,6 +985,15 @@ class ClaimSemanticsJudgmentRequest:
                 "claim-semantics judgment evidence and context must be distinct"
             )
         _bounded_text(self.instructions, "claim-semantics judgment instructions")
+        if (
+            isinstance(self.input_text, str)
+            and len(self.input_text) > MAX_CANONICAL_OBJECT_BYTES
+        ):
+            raise ValidationError(
+                "scientific judgment input retains "
+                f"{len(self.input_text)} characters of source evidence, above its "
+                f"{MAX_CANONICAL_OBJECT_BYTES} limit"
+            )
         _bounded_text(
             self.input_text,
             "claim-semantics judgment input",
@@ -2174,6 +2198,7 @@ class ScientificDatasetSplitAuthority:
                 self.member_unit_ids,
                 "scientific split member unit IDs",
                 allow_empty=False,
+                maximum=MAX_SCIENTIFIC_DATASET_UNITS,
             ),
         )
         object.__setattr__(
@@ -2183,6 +2208,7 @@ class ScientificDatasetSplitAuthority:
                 self.member_unit_hashes,
                 "scientific split member unit hashes",
                 allow_empty=False,
+                maximum=MAX_SCIENTIFIC_DATASET_UNITS,
             ),
         )
         if len(self.member_unit_ids) != len(self.member_unit_hashes):
@@ -2195,6 +2221,7 @@ class ScientificDatasetSplitAuthority:
             _identifier_tuple(
                 self.excluded_unit_ids,
                 "scientific split excluded unit IDs",
+                maximum=MAX_SCIENTIFIC_DATASET_UNITS,
             ),
         )
         for name in (
@@ -5568,9 +5595,10 @@ def _scientific_dataset_source_projection(
         raise ValidationError(
             "scientific dataset data must be a non-empty unit-record list"
         )
-    if len(data) > MAX_SEQUENCE_ITEMS:
+    if len(data) > MAX_SCIENTIFIC_DATASET_UNITS:
         raise ValidationError(
-            "scientific dataset exceeds the supported unit-record bound"
+            "scientific dataset exceeds the supported unit-record bound: "
+            f"{len(data)} units, at most {MAX_SCIENTIFIC_DATASET_UNITS}"
         )
     unit_ids: list[str] = []
     unit_hashes: list[str] = []
@@ -5897,6 +5925,37 @@ def _scientific_dataset_transport_event_index(
     return matches[0]
 
 
+def _require_reviewable_scientific_dataset(
+    source: Mapping[str, Any],
+    *,
+    raw: bytes,
+    manifest_payload: Mapping[str, Any],
+) -> None:
+    """Refuse a Dataset whose mandatory usage review cannot hold its sources.
+
+    The review input embeds the raw body, the manifest, and the proposal's unit
+    identities. Their encoded size alone is a lower bound for that input, so
+    this rejects only Datasets that could never be reviewed, before any write.
+    """
+
+    required = len(
+        canonical_json_bytes(
+            [
+                raw.decode("utf-8"),
+                canonical_json_bytes(manifest_payload).decode("utf-8"),
+                list(source["unit_ids"]),
+                list(source["unit_hashes"]),
+            ]
+        ).decode("utf-8")
+    )
+    if required > MAX_CANONICAL_OBJECT_BYTES:
+        raise ValidationError(
+            "scientific dataset is too large for its independent usage review: "
+            f"{source['data_item_count']} units need at least {required} characters, "
+            f"at most {MAX_CANONICAL_OBJECT_BYTES}; use fewer units or smaller rows"
+        )
+
+
 def register_scientific_dataset_usage_proposal(
     registry: ArtifactRegistry,
     ledger: EventLedger,
@@ -5911,7 +5970,7 @@ def register_scientific_dataset_usage_proposal(
 
     validate_identifier(run_id, "scientific dataset run ID")
     _require_run_scoped_authority_paths(registry, ledger, run_id=run_id)
-    transport, source, _raw, acquisition_plan, contract_record = (
+    transport, source, raw, acquisition_plan, contract_record = (
         _resolve_scientific_dataset_transport(
             registry,
             ledger,
@@ -5939,6 +5998,9 @@ def register_scientific_dataset_usage_proposal(
         raw_record=transport.raw_response_artifact,
         transport_authority_record=transport.authority_artifact,
         response_receipt_record=transport.response_receipt_artifact,
+    )
+    _require_reviewable_scientific_dataset(
+        source, raw=raw, manifest_payload=manifest_payload,
     )
     manifest = registry.put_json(
         manifest_payload,
@@ -7418,11 +7480,13 @@ def _scientific_dataset_partition_projection(
         tuple(unit_ids_value),
         "scientific split Dataset unit IDs",
         allow_empty=False,
+        maximum=MAX_SCIENTIFIC_DATASET_UNITS,
     )
     unit_hashes = _hash_tuple(
         tuple(unit_hashes_value),
         "scientific split Dataset unit hashes",
         allow_empty=False,
+        maximum=MAX_SCIENTIFIC_DATASET_UNITS,
     )
     if len(set(unit_ids)) != len(unit_ids):
         raise ValidationError("scientific split Dataset unit IDs are duplicated")

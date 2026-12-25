@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -9,7 +10,18 @@ import unittest
 from unittest.mock import patch
 
 from scientist_one.artifacts import ArtifactRegistry
+from scientist_one.bounded_mean_inference import (
+    MAX_BOUNDED_MEAN_UNITS,
+    BoundedMeanDecision,
+    BoundedMeanInferencePlan,
+    PairedRowCorrectnessCounts,
+    analyze_fixed_complete_bounded_mean,
+)
 from scientist_one.errors import ValidationError
+from scientist_one.generic_ml_projection import (
+    GENERIC_ML_DATASET_ROW_SCHEMA,
+    parse_bounded_integer_classification_dataset,
+)
 from scientist_one.ledger import EventLedger
 from scientist_one.models import MacroState
 from scientist_one.roles import Role
@@ -76,7 +88,9 @@ class DatasetPublicationAtomicityTests(unittest.TestCase):
             created_at=created_at,
         )
 
-    def _fixture(self) -> dict[str, object]:
+    def _fixture(
+        self, data: list[dict[str, object]] | None = None
+    ) -> dict[str, object]:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -94,7 +108,7 @@ class DatasetPublicationAtomicityTests(unittest.TestCase):
                     "https://creativecommons.org/licenses/by/4.0/"
                 ),
             },
-            "data": [
+            "data": data if data is not None else [
                 {"unit_id": f"unit-{index}", "value": index}
                 for index in range(8)
             ],
@@ -257,13 +271,14 @@ class DatasetPublicationAtomicityTests(unittest.TestCase):
             "contract": contract,
             "contract_record": contract_record,
             "proposal": proposal,
+            "raw_bytes": source_bytes,
             "semantic": semantic,
             "semantic_resolution": semantic_resolution,
         }
 
     @contextmanager
-    def _patched_fixture(self):
-        fixture = self._fixture()
+    def _patched_fixture(self, data: list[dict[str, object]] | None = None):
+        fixture = self._fixture(data)
         with patch.object(
             research_state,
             "_require_scientific_dataset_usage_semantic_authority",
@@ -304,6 +319,184 @@ class DatasetPublicationAtomicityTests(unittest.TestCase):
                 fixture["contract_record"].sha256
             ),
         )
+
+    @staticmethod
+    def _expected_roles(source, excluded: set[str]) -> dict[str, tuple[str, ...]]:
+        """Independent known answer for the frozen 70/10/10/10 hash order."""
+
+        ordered = sorted(
+            (item for item in source["unit_ids"] if item not in excluded),
+            key=lambda item: hashlib.sha256(
+                f"{source['data_projection_sha256']}:{item}".encode("utf-8")
+            ).hexdigest(),
+        )
+        tenth = max(1, len(ordered) // 10)
+        train = len(ordered) - 3 * tenth
+        return {
+            "TRAIN": tuple(ordered[:train]),
+            "EXPLORATORY": tuple(ordered[train : train + tenth]),
+            "VALIDATION": tuple(ordered[train + tenth : train + 2 * tenth]),
+            "CONFIRMATORY": tuple(ordered[-tenth:]),
+        }
+
+    @contextmanager
+    def _patched_transport(self, fixture):
+        resolution = fixture["semantic_resolution"]
+        ledger = fixture["ledger"]
+        with patch.object(
+            research_state,
+            "_resolve_scientific_dataset_transport",
+            return_value=(
+                resolution[3],
+                fixture["source"],
+                fixture["raw_bytes"],
+                resolution[8],
+                fixture["contract_record"],
+            ),
+        ), patch.object(
+            research_state,
+            "_scientific_dataset_transport_event_index",
+            return_value=(len(ledger.events()) - 1, None),
+        ):
+            yield
+
+    @staticmethod
+    def _propose_usage(fixture):
+        return research_state.register_scientific_dataset_usage_proposal(
+            fixture["registry"],
+            fixture["ledger"],
+            run_id=RUN_ID,
+            acquisition_plan_artifact_hash="a" * 64,
+            evaluation_contract_artifact_hash="b" * 64,
+            transport_authority_artifact_hash="c" * 64,
+            response_receipt_artifact_hash="d" * 64,
+        )
+
+    @staticmethod
+    def _classification_rows(count: int) -> list[dict[str, object]]:
+        return [
+            {
+                "schema_version": GENERIC_ML_DATASET_ROW_SCHEMA,
+                "unit_id": f"unit-{index}",
+                "features": [index % 7, -(index % 5)],
+                "label": index % 2,
+            }
+            for index in range(count)
+        ]
+
+    def test_dataset_unit_bound_matches_the_numeric_procedure(self) -> None:
+        maximum = research_state.MAX_SCIENTIFIC_DATASET_UNITS
+        self.assertEqual(maximum, MAX_BOUNDED_MEAN_UNITS)
+        data = [{"unit_id": f"unit-{index}"} for index in range(maximum + 1)]
+        document = {
+            "schema_version": "scientific-dataset-source/v1",
+            "dataset_id": "dataset-public",
+            "name": "Audited public Dataset",
+            "version": "2026-08-30",
+            "license": {
+                "spdx_id": "CC-BY-4.0",
+                "canonical_url": "https://creativecommons.org/licenses/by/4.0/",
+            },
+            "data": data[:-1],
+        }
+        source = research_state._scientific_dataset_source_projection(
+            canonical_json_bytes(document)
+        )
+        self.assertEqual(source["data_item_count"], maximum)
+        document["data"] = data
+        with self.assertRaisesRegex(
+            ValidationError, f"{maximum + 1} units, at most {maximum}"
+        ):
+            research_state._scientific_dataset_source_projection(
+                canonical_json_bytes(document)
+            )
+
+    def test_unit_bound_does_not_widen_other_bounded_sequences(self) -> None:
+        values = tuple(f"item-{index}" for index in range(257))
+        digests = tuple(hashlib.sha256(v.encode()).hexdigest() for v in values)
+        with self.assertRaisesRegex(ValidationError, "bounded cardinality"):
+            research_state._identifier_tuple(values, "ordinary identifiers")
+        with self.assertRaisesRegex(ValidationError, "bounded cardinality"):
+            research_state._hash_tuple(digests, "ordinary hashes")
+
+    def test_split_assignment_is_the_same_rule_at_old_and_new_sizes(self) -> None:
+        for count in (8, 256, 257, 4096):
+            with self.subTest(count=count), self._patched_fixture(
+                [{"unit_id": f"unit-{index}"} for index in range(count)]
+            ) as fixture:
+                authority = self._register_authority(fixture)
+                records = self._register_splits(fixture, authority)
+                resolved = {
+                    str(item.split_role): item
+                    for item in (
+                        research_state.require_scientific_dataset_split_authority(
+                            fixture["registry"],
+                            fixture["ledger"],
+                            run_id=RUN_ID,
+                            split_authority_artifact_hash=record.sha256,
+                        )
+                        for record in records
+                    )
+                }
+                expected = self._expected_roles(fixture["source"], {"unit-7"})
+                self.assertEqual(
+                    {role: item.member_unit_ids for role, item in resolved.items()},
+                    expected,
+                )
+                if count == 4096:
+                    self._assert_powered_inference(resolved["CONFIRMATORY"])
+
+    def _assert_powered_inference(self, split) -> None:
+        self.assertEqual(len(split.member_unit_ids), 409)
+        plan = BoundedMeanInferencePlan(
+            alpha=0.05,
+            benefit_margin=0.01,
+            harm_margin=0.01,
+            minimum_unit_count=100,
+            unit_ids=split.member_unit_ids,
+            seed_order=(7,),
+        )
+        # 20 net wins in 100 rows was undecidable with the former 25 rows.
+        result = analyze_fixed_complete_bounded_mean(
+            plan=plan,
+            rows=tuple(
+                PairedRowCorrectnessCounts(unit_id, 1, int(index % 5 == 0), 0)
+                for index, unit_id in enumerate(split.member_unit_ids)
+            ),
+        )
+        self.assertAlmostEqual(result.confidence_high - result.confidence_low, 0.2686, 3)
+        self.assertIs(result.decision, BoundedMeanDecision.SUPPORTED)
+
+    def test_large_classification_dataset_reaches_its_usage_review(self) -> None:
+        with self._patched_fixture(self._classification_rows(3000)) as fixture:
+            rows = parse_bounded_integer_classification_dataset(fixture["raw_bytes"])
+            self.assertEqual(
+                tuple(row.unit_hash for row in rows), fixture["source"]["unit_hashes"]
+            )
+            with self._patched_transport(fixture):
+                proposal = self._propose_usage(fixture)
+                request = (
+                    research_state.build_scientific_dataset_usage_judgment_request(
+                        fixture["registry"],
+                        fixture["ledger"],
+                        run_id=RUN_ID,
+                        proposal_artifact_hash=proposal.sha256,
+                    )
+                )
+            self.assertLessEqual(
+                len(request.input_bytes), research_state.MAX_CANONICAL_OBJECT_BYTES
+            )
+
+    def test_unreviewable_dataset_is_refused_before_any_write(self) -> None:
+        with self._patched_fixture(self._classification_rows(4096)) as fixture:
+            before = fixture["registry"].verify_all(raise_on_error=True)
+            with self._patched_transport(fixture), self.assertRaisesRegex(
+                ValidationError, "too large for its independent usage review: 4096 units"
+            ):
+                self._propose_usage(fixture)
+            self.assertEqual(
+                fixture["registry"].verify_all(raise_on_error=True), before
+            )
 
     def test_publication_family_is_idempotent_and_timestamp_bound(self) -> None:
         with self._patched_fixture() as fixture:
