@@ -21,6 +21,7 @@ import hashlib
 import math
 import os
 from pathlib import Path, PurePath
+import re
 import secrets
 import shutil
 import signal
@@ -5094,8 +5095,9 @@ class LocalMacBackend:
         acquired = self._execution_slots.acquire(timeout=self._queue_timeout_seconds)
         if not acquired:
             with self._lock:
-                job.state = RunState.FAILED
-                job.reason = "LOCAL_QUEUE_TIMEOUT"
+                if job.state is not RunState.CANCELLED:
+                    job.state = RunState.FAILED
+                    job.reason = "LOCAL_QUEUE_TIMEOUT"
                 self._record_job_outcome(job)
             return self._receipt(job)
         with self._lock:
@@ -5495,6 +5497,28 @@ class LocalMacBackend:
                 self._record_job_outcome(job)
         return self._receipt(job)
 
+    @staticmethod
+    def _next_resume_log_index(job: _LocalJob) -> int:
+        """Return an index after every resume log that is already on disk.
+
+        A recovered job starts counting launches again, so the count alone
+        would name the log of an earlier resume.  The index is fixed before the
+        launch: a log that the worker plants afterwards still ends in failure.
+        """
+
+        try:
+            names = os.listdir(job.directory)
+        except OSError as exc:
+            raise ExperimentIntegrityError(
+                "local job directory cannot be enumerated"
+            ) from exc
+        used = [
+            int(match.group(1))
+            for name in names
+            if (match := re.fullmatch(r"std(?:out|err)-resume-([0-9]{1,9})\.log", name))
+        ]
+        return max(job.execution_count, *used, 1) + 1
+
     def resume(self, job_id: str) -> SubmissionReceipt:
         """Explicitly continue one preempted job from its bound checkpoint."""
 
@@ -5510,14 +5534,18 @@ class LocalMacBackend:
                 raise ExperimentIntegrityError("checkpoint does not bind the execution plan")
             if checkpoint_sha256 != job.checkpoint_sha256:
                 raise ExperimentIntegrityError("checkpoint changed before resume")
+            log_index = self._next_resume_log_index(job)
             job.resumed_from_checkpoint_sha256 = checkpoint_sha256
             job.state = RunState.QUEUED
             job.reason = "EXPLICIT_CHECKPOINT_RESUME_QUEUED"
         acquired = self._execution_slots.acquire(timeout=self._queue_timeout_seconds)
         if not acquired:
             with self._lock:
-                job.state = RunState.PREEMPTED
-                job.reason = "LOCAL_RESUME_QUEUE_TIMEOUT"
+                if job.state is RunState.CANCELLED:
+                    self._record_job_outcome(job)
+                else:
+                    job.state = RunState.PREEMPTED
+                    job.reason = "LOCAL_RESUME_QUEUE_TIMEOUT"
             return self._receipt(job)
         with self._lock:
             if job.state == RunState.CANCELLED:
@@ -5526,7 +5554,6 @@ class LocalMacBackend:
                 return self._receipt(job)
             job.state = RunState.RUNNING
             job.execution_count += 1
-            execution_count = job.execution_count
         environment = self._scrubbed_environment(job.spec, job.directory)
         try:
             try:
@@ -5548,7 +5575,7 @@ class LocalMacBackend:
         return self._finalize_execution(
             job,
             result,
-            log_suffix=f"-resume-{execution_count}",
+            log_suffix=f"-resume-{log_index}",
         )
 
     def _capture_and_validate_manifest(self, job: _LocalJob, *, first_capture: bool) -> None:

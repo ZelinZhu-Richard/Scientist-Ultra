@@ -936,6 +936,102 @@ class LocalMacControlTests(unittest.TestCase):
                 )
                 self.assertEqual(recovered.state, RunState.FAILED)
 
+    def test_repeated_recovery_and_resume_keep_every_log(self) -> None:
+        for legs in (3, 4):
+            with self.subTest(legs=legs), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                finished = 0
+
+                def runner(run_spec, job_directory, environment):
+                    nonlocal finished
+                    finished += 1
+                    if finished == legs:
+                        write_manifest(run_spec, job_directory)
+                        return ExecutionResult(0, stdout=b"last")
+                    self._write_bound_checkpoint(run_spec, job_directory, environment)
+                    return ExecutionResult(75, stdout=b"leg %d" % finished)
+
+                run_spec = spec(f"run-repeated-resume-{legs}")
+                backend = self._diagnostic_backend(root, runner)
+                receipt = backend.submit(run_spec, idempotency_key="first")
+                for leg in range(2, legs + 1):
+                    self.assertEqual(receipt.state, RunState.PREEMPTED)
+                    backend = self._diagnostic_backend(root, runner)
+                    backend.recover(run_spec, idempotency_key=f"leg-{leg}")
+                    receipt = backend.resume(receipt.job_id)
+                self.assertEqual(receipt.state, RunState.SUCCEEDED)
+                logs = backend._jobs[receipt.job_id].directory.glob("stdout*.log")
+                self.assertEqual(
+                    sorted(path.read_bytes() for path in logs),
+                    sorted([b"last", *(b"leg %d" % n for n in range(1, legs))]),
+                )
+                self.assertEqual(
+                    self._never_running_backend(root)
+                    .recover(run_spec, idempotency_key="after")
+                    .state,
+                    RunState.SUCCEEDED,
+                )
+
+    def test_log_planted_during_a_resume_is_still_a_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def runner(run_spec, job_directory, environment):
+                self._write_bound_checkpoint(run_spec, job_directory, environment)
+                if (job_directory / "stdout.log").exists():
+                    for index in range(1, 6):
+                        (job_directory / f"stdout-resume-{index}.log").write_bytes(b"x")
+                return ExecutionResult(75, stdout=b"real")
+
+            run_spec = spec("run-planted-resume-log")
+            backend = self._diagnostic_backend(root, runner)
+            receipt = backend.submit(run_spec, idempotency_key="planted-resume")
+            with self.assertRaises((PathSecurityError, OSError)):
+                backend.resume(receipt.job_id)
+            self.assertEqual(
+                self._never_running_backend(root)
+                .recover(run_spec, idempotency_key="planted-resume-again")
+                .state,
+                RunState.FAILED,
+            )
+
+    def test_cancellation_while_waiting_for_a_slot_is_final(self) -> None:
+        for resumed in (False, True):
+            with self.subTest(resumed=resumed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+
+                def runner(run_spec, job_directory, environment):
+                    self._write_bound_checkpoint(run_spec, job_directory, environment)
+                    return ExecutionResult(75)
+
+                backend = self._diagnostic_backend(root, runner)
+                run_spec = spec("run-cancelled-in-queue")
+                if resumed:
+                    receipt = backend.submit(run_spec, idempotency_key="queued")
+                    self.assertEqual(receipt.state, RunState.PREEMPTED)
+
+                def cancel_then_time_out(timeout=None):
+                    (job_id,) = backend._jobs
+                    self.assertEqual(backend.cancel(job_id).state, RunState.CANCELLED)
+                    return False
+
+                with mock.patch.object(backend, "_execution_slots") as slots:
+                    slots.acquire.side_effect = cancel_then_time_out
+                    receipt = (
+                        backend.resume(receipt.job_id)
+                        if resumed
+                        else backend.submit(run_spec, idempotency_key="queued")
+                    )
+                self.assertEqual(receipt.state, RunState.CANCELLED)
+                with self.assertRaises(ExperimentError):
+                    backend.resume(receipt.job_id)
+                self.assertEqual(
+                    self._never_running_backend(root)
+                    .recover(run_spec, idempotency_key="queued-again")
+                    .state,
+                    RunState.CANCELLED,
+                )
+
     def test_failed_log_publication_is_a_recorded_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
