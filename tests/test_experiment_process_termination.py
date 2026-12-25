@@ -307,6 +307,43 @@ class LocalProcessTreeTerminationTests(unittest.TestCase):
             with self.assertRaises(ExperimentIntegrityError):
                 backend.collect(status.job_id)
 
+    def test_real_failed_worker_stays_failed_in_a_new_backend(self) -> None:
+        for run_id, child_seconds, exit_code, reason in (
+            (
+                "restart-descendant", "60", 0,
+                "EXECUTION_EXCEPTION:LocalDescendantProcessError",
+            ),
+            ("restart-exit-code", "0.01", 7, "PROCESS_EXIT:7"),
+        ):
+            with self.subTest(run_id=run_id), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                backend, spec = self._exiting_backend_and_spec(
+                    root, run_id, child_seconds=child_seconds, exit_code=exit_code
+                )
+                try:
+                    backend.submit(
+                        spec,
+                        idempotency_key=run_id,
+                        input_artifact_paths=self._input_artifact_paths(),
+                    )
+                except LocalDescendantProcessError:
+                    pass
+                job_id = f"local-{spec.sha256[:20]}"
+                self.assertTrue(
+                    (backend._jobs[job_id].directory / "output-manifest.json").is_file()
+                )
+                fresh = LocalMacBackend(root, allowed_executables=(sys.executable,))
+                receipt = fresh.recover(spec, idempotency_key=f"{run_id}-recovered")
+
+                self.assertEqual(receipt.state, RunState.FAILED)
+                self.assertFalse(receipt.cache_hit)
+                self.assertEqual(
+                    fresh.reconcile(job_id).reason,
+                    f"RECOVERED_RECORDED_OUTCOME:{reason}",
+                )
+                with self.assertRaises(ExperimentIntegrityError):
+                    fresh.collect(job_id)
+
     def test_descendant_surviving_failed_exit_is_terminated(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

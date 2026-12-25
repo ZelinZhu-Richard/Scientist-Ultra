@@ -128,6 +128,9 @@ LOCAL_MAC_EXECUTION_INPUT_KINDS = (
     "evaluator",
 )
 LOCAL_MAC_EXECUTION_MODE_SCHEMA = "SCIENTIST_ONE_LOCAL_MAC_EXECUTION_MODE_V1"
+LOCAL_MAC_JOB_OUTCOME_SCHEMA = "SCIENTIST_ONE_LOCAL_MAC_JOB_OUTCOME_V1"
+LOCAL_MAC_MAX_JOB_OUTCOME_BYTES = 64 * 1024
+LOCAL_MAC_MAX_JOB_OUTCOME_REASON_CHARACTERS = 4 * 1024
 COMPUTE_ESCALATION_INPUT_SCHEMA = "SCIENTIST_ONE_COMPUTE_ESCALATION_INPUT_V1"
 COMPUTE_ESCALATION_PLAN_AUTHORITY_V1_SCHEMA = (
     "SCIENTIST_ONE_COMPUTE_ESCALATION_PLAN_AUTHORITY_V1"
@@ -3850,6 +3853,133 @@ class LocalMacBackend:
         return self._root / parent_relative / job_id
 
     @staticmethod
+    def _job_outcome_path(job_id: str) -> str:
+        # The record sits beside the job directory, not inside it, because the
+        # job directory is the one place an isolated worker may write.
+        return f".scientist-one-build/experiments/local-mac/{job_id}.outcome.json"
+
+    @staticmethod
+    def _job_outcome_bytes(job: _LocalJob) -> bytes:
+        assert job.execution_plan is not None
+        reason = job.reason
+        if reason is not None:
+            reason = reason.encode("ascii", "backslashreplace").decode("ascii")[
+                :LOCAL_MAC_MAX_JOB_OUTCOME_REASON_CHARACTERS
+            ]
+        return canonical_json_bytes(
+            {
+                "schema_version": LOCAL_MAC_JOB_OUTCOME_SCHEMA,
+                "job_id": job.job_id,
+                "spec_sha256": job.spec.sha256,
+                "execution_plan_sha256": job.execution_plan.sha256,
+                "state": job.state.value,
+                "reason": reason,
+                "manifest_sha256": (
+                    job.manifest_sha256
+                    if job.state is RunState.SUCCEEDED
+                    else None
+                ),
+                "scientific_evidence": False,
+            }
+        ) + b"\n"
+
+    def _record_job_outcome(self, job: _LocalJob) -> None:
+        """Persist the one terminal outcome of a job before a caller sees it.
+
+        ``recover()`` accepts outputs only with a recorded success, so losing
+        this record can refuse a good job but can never promote a failed one.
+        """
+
+        path = self._job_outcome_path(job.job_id)
+        with self._lock:
+            try:
+                atomic_write_bytes(
+                    self._root,
+                    path,
+                    self._job_outcome_bytes(job),
+                    immutable=True,
+                    mode=0o400,
+                )
+            except Exception as exc:
+                job.state = RunState.FAILED
+                job.reason = "JOB_OUTCOME_RECORD_FAILED"
+                job.manifest = None
+                job.manifest_sha256 = None
+                job.manifest_bytes = None
+                job.artifact_hashes = ()
+                # Another writer may have planted this name. Replace whatever is
+                # there with the failure, so a forged success cannot survive.
+                try:
+                    atomic_write_bytes(
+                        self._root,
+                        path,
+                        self._job_outcome_bytes(job),
+                        overwrite=True,
+                        mode=0o400,
+                    )
+                except (OSError, ValidationError):
+                    pass
+                raise ExperimentIntegrityError(
+                    "local job outcome could not be recorded"
+                ) from exc
+
+    def _load_job_outcome(self, job: _LocalJob) -> Mapping[str, Any] | None:
+        """Return the exact recorded outcome, or None when none was recorded."""
+
+        assert job.execution_plan is not None
+        payload = read_confined_bytes(
+            self._root,
+            self._job_outcome_path(job.job_id),
+            reject_hardlinks=True,
+            max_bytes=LOCAL_MAC_MAX_JOB_OUTCOME_BYTES,
+            missing_ok=True,
+        )
+        if payload is None:
+            return None
+        try:
+            value = safe_json_loads(
+                payload, max_bytes=LOCAL_MAC_MAX_JOB_OUTCOME_BYTES
+            )
+            if (
+                not isinstance(value, Mapping)
+                or set(value)
+                != {
+                    "schema_version",
+                    "job_id",
+                    "spec_sha256",
+                    "execution_plan_sha256",
+                    "state",
+                    "reason",
+                    "manifest_sha256",
+                    "scientific_evidence",
+                }
+                or value["schema_version"] != LOCAL_MAC_JOB_OUTCOME_SCHEMA
+                or value["job_id"] != job.job_id
+                or value["spec_sha256"] != job.spec.sha256
+                or value["execution_plan_sha256"] != job.execution_plan.sha256
+                or value["state"]
+                not in {
+                    RunState.SUCCEEDED.value,
+                    RunState.FAILED.value,
+                    RunState.CANCELLED.value,
+                    RunState.INVALID_OUTPUT.value,
+                }
+                or not isinstance(value["reason"], (str, type(None)))
+                or value["scientific_evidence"] is not False
+                or payload != canonical_json_bytes(value) + b"\n"
+            ):
+                raise ExperimentError("local job outcome fields are invalid")
+            if value["state"] == RunState.SUCCEEDED.value:
+                validate_sha256(value["manifest_sha256"], "outcome manifest SHA-256")
+            elif value["manifest_sha256"] is not None:
+                raise ExperimentError("unsuccessful outcome names a manifest")
+        except (ValidationError, TypeError) as exc:
+            raise ExperimentIntegrityError(
+                "persisted local job outcome is malformed"
+            ) from exc
+        return value
+
+    @staticmethod
     def _read_held_descriptor(descriptor: int, *, maximum_bytes: int) -> bytes:
         metadata = os.fstat(descriptor)
         if (
@@ -4910,6 +5040,10 @@ class LocalMacBackend:
             suffix = self._local_job_suffix()
             job_id = f"local-{spec.sha256[:20]}{suffix}"
             relative_directory = f".scientist-one-build/experiments/local-mac/{job_id}"
+            if os.path.lexists(self._root / self._job_outcome_path(job_id)):
+                raise SubmissionConflictError(
+                    "local job outcome already exists; use explicit recovery"
+                )
             directory = self._create_job_directory(job_id)
             staged_input_names, input_binding_sha256 = (
                 self._stage_execution_inputs(
@@ -4962,10 +5096,12 @@ class LocalMacBackend:
             with self._lock:
                 job.state = RunState.FAILED
                 job.reason = "LOCAL_QUEUE_TIMEOUT"
+                self._record_job_outcome(job)
             return self._receipt(job)
         with self._lock:
             if job.state == RunState.CANCELLED:
                 self._execution_slots.release()
+                self._record_job_outcome(job)
                 return self._receipt(job)
             job.state = RunState.RUNNING
             job.execution_count += 1
@@ -4981,6 +5117,7 @@ class LocalMacBackend:
                 with self._lock:
                     job.state = RunState.FAILED
                     job.reason = f"EXECUTION_EXCEPTION:{type(exc).__name__}"
+                    self._record_job_outcome(job)
                 if isinstance(exc, (ExperimentError, ExperimentIntegrityError, PathSecurityError)):
                     raise
                 return self._receipt(job)
@@ -4996,6 +5133,11 @@ class LocalMacBackend:
         job directory for the exact frozen spec, revalidates the persisted spec
         and adaptive plan, and then verifies either all returned artifacts or a
         bound checkpoint.  It never retries work and never selects a backend.
+
+        Returned artifacts count only with this backend's recorded success for
+        the same manifest bytes.  A recorded failure is rehydrated as that
+        failure.  With no record, for example after the parent was killed
+        before it observed the worker's exit, outputs alone are refused.
         """
 
         if not isinstance(spec, FrozenRunSpec):
@@ -5124,8 +5266,16 @@ class LocalMacBackend:
             max_bytes=MAX_OUTPUT_MANIFEST_BYTES,
             missing_ok=True,
         )
-        if manifest_payload is not None:
+        outcome = self._load_job_outcome(job)
+        if outcome is not None and outcome["state"] != RunState.SUCCEEDED.value:
+            job.state = RunState(outcome["state"])
+            job.reason = f"RECOVERED_RECORDED_OUTCOME:{outcome['reason']}"
+        elif outcome is not None:
             self._capture_and_validate_manifest(job, first_capture=True)
+            if job.manifest_sha256 != outcome["manifest_sha256"]:
+                raise ExperimentIntegrityError(
+                    "output manifest differs from the recorded job outcome"
+                )
             job.state = RunState.SUCCEEDED
             job.reason = (
                 "RECOVERED_INJECTED_DIAGNOSTIC_UNTESTED_UNPROMOTABLE"
@@ -5166,6 +5316,10 @@ class LocalMacBackend:
             ) = self._bound_checkpoint_sha256(job)
             job.state = RunState.PREEMPTED
             job.reason = "RECOVERED_BOUND_CHECKPOINT"
+        elif manifest_payload is not None:
+            raise ExperimentIntegrityError(
+                "persisted outputs have no recorded successful outcome"
+            )
         else:
             raise ExperimentError("no completed outputs or checkpoint are available for recovery")
 
@@ -5258,6 +5412,7 @@ class LocalMacBackend:
             # runner returns afterward.  In particular, a late valid manifest
             # cannot turn cancelled work back into scientific evidence.
             if job.state == RunState.CANCELLED:
+                self._record_job_outcome(job)
                 return self._receipt(job)
             if result.timed_out:
                 job.state = RunState.FAILED
@@ -5310,6 +5465,9 @@ class LocalMacBackend:
                 except (ValidationError, ExperimentIntegrityError, PathSecurityError) as exc:
                     job.state = RunState.INVALID_OUTPUT
                     job.reason = f"OUTPUT_INVALID:{type(exc).__name__}:{exc}"
+            # A preempted job is not terminal: it may still be resumed.
+            if job.state is not RunState.PREEMPTED:
+                self._record_job_outcome(job)
         return self._receipt(job)
 
     def resume(self, job_id: str) -> SubmissionReceipt:
@@ -5339,6 +5497,7 @@ class LocalMacBackend:
         with self._lock:
             if job.state == RunState.CANCELLED:
                 self._execution_slots.release()
+                self._record_job_outcome(job)
                 return self._receipt(job)
             job.state = RunState.RUNNING
             job.execution_count += 1
@@ -5355,6 +5514,7 @@ class LocalMacBackend:
                 with self._lock:
                     job.state = RunState.FAILED
                     job.reason = f"RESUME_EXCEPTION:{type(exc).__name__}"
+                    self._record_job_outcome(job)
                 if isinstance(exc, (ExperimentError, ExperimentIntegrityError, PathSecurityError)):
                     raise
                 return self._receipt(job)

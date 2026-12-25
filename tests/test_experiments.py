@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from scientist_one.artifacts import ArtifactRegistry
+from scientist_one.errors import PathSecurityError
 from scientist_one.experiments import (
     AcceleratorKind,
     CachePolicy,
@@ -792,6 +793,316 @@ class LocalMacControlTests(unittest.TestCase):
             )
             with self.assertRaises(ExperimentError):
                 recovered_backend.resume(first.job_id)
+
+    @staticmethod
+    def _diagnostic_backend(root, runner) -> LocalMacBackend:
+        return LocalMacBackend(
+            root,
+            allowed_executables=("/usr/bin/true",),
+            execution_runner=runner,
+            execution_mode=LocalMacExecutionMode.INJECTED_DIAGNOSTIC,
+        )
+
+    def _never_running_backend(self, root) -> LocalMacBackend:
+        return self._diagnostic_backend(
+            root, lambda *_: self.fail("recovery must not execute")
+        )
+
+    @staticmethod
+    def _write_bound_checkpoint(run_spec, job_directory, environment) -> None:
+        (job_directory / "checkpoint.json").write_bytes(
+            canonical_json_bytes(
+                {
+                    "run_id": run_spec.run_id,
+                    "spec_sha256": run_spec.sha256,
+                    "execution_plan_sha256": environment[
+                        "SCIENTIST_ONE_EXECUTION_PLAN_SHA256"
+                    ],
+                }
+            )
+            + b"\n"
+        )
+
+    @staticmethod
+    def _outcome_path(job_directory: Path) -> Path:
+        return job_directory.with_name(job_directory.name + ".outcome.json")
+
+    def test_recorded_failure_with_valid_outputs_never_recovers_as_success(self) -> None:
+        # Every runner leaves a complete valid manifest and a valid checkpoint.
+        def raising(*_):
+            raise RuntimeError("late runner failure")
+
+        for label, finish, state, reason in (
+            ("exit", lambda *_: ExecutionResult(7), RunState.FAILED, "PROCESS_EXIT:7"),
+            (
+                "timeout",
+                lambda *_: ExecutionResult(0, timed_out=True),
+                RunState.FAILED,
+                "WALL_CLOCK_TIMEOUT",
+            ),
+            (
+                "exception",
+                raising,
+                RunState.FAILED,
+                "EXECUTION_EXCEPTION:RuntimeError",
+            ),
+            (
+                "cancelled",
+                lambda backend, job_id: (
+                    backend.cancel(job_id),
+                    ExecutionResult(0),
+                )[1],
+                RunState.CANCELLED,
+                "CANCELLED_BY_CALLER",
+            ),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+
+                def runner(run_spec, job_directory, environment):
+                    write_manifest(run_spec, job_directory)
+                    self._write_bound_checkpoint(run_spec, job_directory, environment)
+                    return finish(backend, job_directory.name)
+
+                backend = self._diagnostic_backend(root, runner)
+                run_spec = spec(f"run-restart-{label}")
+                receipt = backend.submit(run_spec, idempotency_key=label)
+                self.assertEqual(receipt.state, state)
+
+                fresh = self._never_running_backend(root)
+                recovered = fresh.recover(run_spec, idempotency_key=f"{label}-again")
+                self.assertEqual(recovered.state, state)
+                self.assertFalse(recovered.cache_hit)
+                self.assertIn(reason, fresh.reconcile(receipt.job_id).reason or "")
+                with self.assertRaises(ExperimentIntegrityError):
+                    fresh.collect(receipt.job_id)
+                with self.assertRaises(ExperimentError):
+                    fresh.resume(receipt.job_id)
+
+    def test_refused_output_stays_refused_after_a_later_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def runner(_run_spec, job_directory, _environment):
+                (job_directory / "output-manifest.json").write_bytes(b"{}\n")
+                return ExecutionResult(0)
+
+            backend = self._diagnostic_backend(root, runner)
+            run_spec = spec("run-repaired-output")
+            receipt = backend.submit(run_spec, idempotency_key="repaired-output")
+            self.assertEqual(receipt.state, RunState.INVALID_OUTPUT)
+            write_manifest(run_spec, backend._jobs[receipt.job_id].directory)
+            recovered = self._never_running_backend(root).recover(
+                run_spec, idempotency_key="repaired-output-again"
+            )
+            self.assertEqual(recovered.state, RunState.INVALID_OUTPUT)
+
+    def test_failed_resume_with_valid_outputs_never_recovers_as_success(self) -> None:
+        def raising():
+            raise ExperimentIntegrityError("descendant kept running")
+
+        for label, finish in (
+            ("exit", lambda: ExecutionResult(3)),
+            ("raise", raising),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                attempts = 0
+
+                def runner(run_spec, job_directory, environment):
+                    nonlocal attempts
+                    attempts += 1
+                    self._write_bound_checkpoint(run_spec, job_directory, environment)
+                    if attempts == 1:
+                        return ExecutionResult(75)
+                    write_manifest(run_spec, job_directory)
+                    return finish()
+
+                backend = self._diagnostic_backend(root, runner)
+                run_spec = spec(f"run-resume-{label}")
+                receipt = backend.submit(run_spec, idempotency_key=label)
+                self.assertEqual(receipt.state, RunState.PREEMPTED)
+                self.assertFalse(
+                    self._outcome_path(backend._jobs[receipt.job_id].directory).exists()
+                )
+                try:
+                    self.assertEqual(
+                        backend.resume(receipt.job_id).state, RunState.FAILED
+                    )
+                except ExperimentIntegrityError:
+                    pass
+                recovered = self._never_running_backend(root).recover(
+                    run_spec, idempotency_key=f"{label}-again"
+                )
+                self.assertEqual(recovered.state, RunState.FAILED)
+
+    def test_outputs_without_a_recorded_exit_are_refused(self) -> None:
+        # BaseException stands in for a parent killed after the worker wrote
+        # its outputs but before the parent could judge how the worker ended.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def runner(run_spec, job_directory, _environment):
+                write_manifest(run_spec, job_directory)
+                raise KeyboardInterrupt
+
+            run_spec = spec("run-parent-killed")
+            with self.assertRaises(KeyboardInterrupt):
+                self._diagnostic_backend(root, runner).submit(
+                    run_spec, idempotency_key="parent-killed"
+                )
+            with self.assertRaisesRegex(
+                ExperimentIntegrityError, "no recorded successful outcome"
+            ):
+                self._never_running_backend(root).recover(
+                    run_spec, idempotency_key="parent-killed-again"
+                )
+
+    def test_preempted_job_with_outputs_recovers_only_as_preempted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def runner(run_spec, job_directory, environment):
+                write_manifest(run_spec, job_directory)
+                self._write_bound_checkpoint(run_spec, job_directory, environment)
+                return ExecutionResult(75)
+
+            run_spec = spec("run-preempted-with-outputs")
+            receipt = self._diagnostic_backend(root, runner).submit(
+                run_spec, idempotency_key="preempted-with-outputs"
+            )
+            self.assertEqual(receipt.state, RunState.PREEMPTED)
+            recovered = self._never_running_backend(root).recover(
+                run_spec, idempotency_key="preempted-with-outputs-again"
+            )
+            self.assertEqual(recovered.state, RunState.PREEMPTED)
+
+    def test_malformed_or_substituted_job_outcome_refuses_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def runner(run_spec, job_directory, _environment):
+                write_manifest(run_spec, job_directory)
+                return ExecutionResult(0)
+
+            backend = self._diagnostic_backend(root, runner)
+            run_spec = spec("run-outcome-tamper")
+            receipt = backend.submit(run_spec, idempotency_key="outcome-tamper")
+            self.assertEqual(receipt.state, RunState.SUCCEEDED)
+            path = self._outcome_path(backend._jobs[receipt.job_id].directory)
+            original = path.read_bytes()
+            value = dict(safe_json_loads(original))
+            path.unlink()
+
+            def encoded(**changes) -> bytes:
+                return canonical_json_bytes({**value, **changes}) + b"\n"
+
+            for label, payload in (
+                ("empty", b""),
+                ("truncated", original[:-20]),
+                ("not-an-object", b"[]\n"),
+                ("not-canonical", original + b"\n"),
+                ("oversized", original + b" " * 70_000),
+                ("missing-field", b"{}\n"),
+                ("extra-field", encoded(extra=1)),
+                ("schema", encoded(schema_version="OTHER")),
+                ("other-job", encoded(job_id="local-other")),
+                ("other-spec", encoded(spec_sha256=digest("other"))),
+                ("other-plan", encoded(execution_plan_sha256=digest("other"))),
+                ("not-terminal", encoded(state="PREEMPTED", manifest_sha256=None)),
+                ("state-type", encoded(state=["FAILED"])),
+                ("reason-type", encoded(reason=1)),
+                ("evidence", encoded(scientific_evidence=True)),
+                ("no-manifest", encoded(manifest_sha256=None)),
+                ("other-manifest", encoded(manifest_sha256=digest("other"))),
+                ("failed-with-manifest", encoded(state="FAILED")),
+            ):
+                with self.subTest(label=label):
+                    path.write_bytes(payload)
+                    with self.assertRaises((ExperimentIntegrityError, PathSecurityError)):
+                        self._never_running_backend(root).recover(
+                            run_spec, idempotency_key=f"outcome-{label}"
+                        )
+                    path.unlink()
+            with self.subTest(label="absent"), self.assertRaises(ExperimentIntegrityError):
+                self._never_running_backend(root).recover(
+                    run_spec, idempotency_key="outcome-absent"
+                )
+            elsewhere = root / "outcome-copy.json"
+            elsewhere.write_bytes(original)
+            for label, link in (("symlink", path.symlink_to), ("hardlink", path.hardlink_to)):
+                with self.subTest(label=label):
+                    link(elsewhere)
+                    with self.assertRaises(PathSecurityError):
+                        self._never_running_backend(root).recover(
+                            run_spec, idempotency_key=f"outcome-{label}"
+                        )
+                    path.unlink()
+            path.write_bytes(original)
+            self.assertEqual(
+                self._never_running_backend(root)
+                .recover(run_spec, idempotency_key="outcome-restored")
+                .state,
+                RunState.SUCCEEDED,
+            )
+
+    def test_worker_cannot_plant_a_successful_job_outcome(self) -> None:
+        for exit_code in (0, 7):
+            with (
+                self.subTest(exit_code=exit_code),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+
+                def runner(run_spec, job_directory, environment):
+                    write_manifest(run_spec, job_directory)
+                    manifest = (job_directory / "output-manifest.json").read_bytes()
+                    self._outcome_path(job_directory).write_bytes(
+                        canonical_json_bytes(
+                            {
+                                "schema_version": (
+                                    "SCIENTIST_ONE_LOCAL_MAC_JOB_OUTCOME_V1"
+                                ),
+                                "job_id": job_directory.name,
+                                "spec_sha256": run_spec.sha256,
+                                "execution_plan_sha256": environment[
+                                    "SCIENTIST_ONE_EXECUTION_PLAN_SHA256"
+                                ],
+                                "state": "SUCCEEDED",
+                                "reason": None,
+                                "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+                                "scientific_evidence": False,
+                            }
+                        )
+                        + b"\n"
+                    )
+                    return ExecutionResult(exit_code)
+
+                backend = self._diagnostic_backend(root, runner)
+                run_spec = spec(f"run-planted-outcome-{exit_code}")
+                with self.assertRaisesRegex(
+                    ExperimentIntegrityError, "outcome could not be recorded"
+                ):
+                    backend.submit(run_spec, idempotency_key="planted")
+                recovered = self._never_running_backend(root).recover(
+                    run_spec, idempotency_key="planted-again"
+                )
+                self.assertEqual(recovered.state, RunState.FAILED)
+
+    def test_existing_job_outcome_blocks_a_new_submission(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            backend = self._diagnostic_backend(root, lambda *_: ExecutionResult(1))
+            run_spec = spec("run-outcome-append-only")
+            receipt = backend.submit(run_spec, idempotency_key="append-only")
+            job_directory = backend._jobs[receipt.job_id].directory
+            job_directory.rename(job_directory.with_name("moved-away"))
+            with self.assertRaisesRegex(
+                SubmissionConflictError, "outcome already exists"
+            ):
+                self._never_running_backend(root).submit(
+                    run_spec, idempotency_key="append-only-again"
+                )
 
     def test_local_backend_rejects_cloud_profile(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
