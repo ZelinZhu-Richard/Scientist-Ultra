@@ -2441,6 +2441,8 @@ def _http_failure(
             f"until {requested.isoformat().replace('+00:00', 'Z')}"
             if isinstance(requested, datetime)
             else f"of {requested:.15g} seconds"
+            if math.isfinite(requested)
+            else "too long to represent"
         )
         reason += f"; retries stopped because the server requested a wait {wait}"
     return _ParsedNativeResponse(

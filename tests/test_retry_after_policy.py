@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
 import tempfile
 import unittest
 from unittest import mock
@@ -28,6 +29,8 @@ import tests.test_scholarly_gateway as scholarly
 
 DATE = "Tue, 29 Dec 2026 12:00:00 GMT"
 DATE_UNIX = datetime(2026, 12, 29, 12, tzinfo=timezone.utc).timestamp()
+TOO_LARGE = ("9" * 309, "9" * 8000, "1e400", "Fri, 31 Dec 9999 23:59:59 -0500",
+             "Fri, 31 Dec 10000 23:59:59 GMT")
 PLAIN_REASON = "scholarly endpoint rate limit was reached"
 
 
@@ -73,10 +76,27 @@ class RetryAfterPolicyTests(unittest.TestCase):
                 self.assertEqual(result.retry_after, header)
                 self.assertIsNone(result.attempts[0]["retry_delay_seconds"])
 
+    def test_wait_too_large_to_represent_ends_the_retries(self):
+        for header in ("9" * 308, *TOO_LARGE):
+            with self.subTest(header=header[:40]):
+                result, sleeps = self.execute(header)
+                self.assertEqual(sleeps, [])
+                self.assertEqual((result.retrieval_status, len(result.attempts)), ("HTTP_ERROR", 1))
+                self.assertIsNone(result.attempts[0]["retry_delay_seconds"])
+
+    def test_malformed_or_past_extremes_keep_the_plain_backoff(self):
+        for header in ("inf", "Infinity", "-" + "9" * 309, "-1e400", "9" * 309 + "x",
+                       "Tue, 99 Dec 2026 12:00:00 GMT", "Fri, 31 Dec 9999 23:59:60 GMT"):
+            with self.subTest(header=header[:40]):
+                self.assertIsNone(requested_retry_after(header))
+                self.assertEqual(self.execute(header)[1], [0.25])
+
     def test_date_wait_cannot_be_authorized_without_a_wall_clock(self):
-        response = egress.fixture_response(status=429, extra_headers=(("Retry-After", DATE),))
         policy = egress.basic_policy()
-        self.assertIsNone(EgressGateway._retry_delay(None, response, 1, policy))
+        for header in (DATE, *TOO_LARGE):
+            with self.subTest(header=header[:40]):
+                response = egress.fixture_response(status=429, extra_headers=(("Retry-After", header),))
+                self.assertIsNone(EgressGateway._retry_delay(None, response, 1, policy))
 
     def test_parser_forms(self):
         self.assertEqual(requested_retry_after("120"), 120.0)
@@ -87,6 +107,11 @@ class RetryAfterPolicyTests(unittest.TestCase):
         for value in (None, "soon", "-1", "inf", "nan", "Tue, 99 Dec 2026 12:00:00 GMT"):
             with self.subTest(value=value):
                 self.assertIsNone(requested_retry_after(value))
+
+
+        for value in TOO_LARGE:
+            with self.subTest(value=value[:40]):
+                self.assertEqual(requested_retry_after(value), math.inf)
 
 
 class ScholarlyRateLimitTests(unittest.TestCase):
@@ -133,11 +158,23 @@ class ScholarlyRateLimitTests(unittest.TestCase):
                 self.assertEqual((envelope.status, envelope.failure_reason),
                                  (captured.status, captured.failure_reason))
 
+    def test_wait_too_large_to_represent_is_named_without_a_number_and_replays(self):
+        for header in TOO_LARGE:
+            with self.subTest(header=header[:40]):
+                captured, transport = self.fetch(header)
+                self.assertEqual(len(transport.prepared_requests), 1)
+                self.assertEqual(captured.failure_reason, f"{PLAIN_REASON}; retries stopped because "
+                                 "the server requested a wait too long to represent")
+                self.assertEqual(self.replay(captured).envelope.failure_reason,
+                                 captured.failure_reason)
+
     def test_exhausted_attempts_keep_the_existing_reason(self):
-        captured, transport = self.fetch("60", maximum_attempts=1)
-        self.assertEqual(len(transport.prepared_requests), 1)
-        self.assertEqual(captured.failure_reason, PLAIN_REASON)
-        self.replay(captured)
+        for header in ("60", "9" * 309):
+            with self.subTest(header=header[:40]):
+                captured, transport = self.fetch(header, maximum_attempts=1)
+                self.assertEqual(len(transport.prepared_requests), 1)
+                self.assertEqual(captured.failure_reason, PLAIN_REASON)
+                self.replay(captured)
 
     def test_replay_refuses_a_different_requested_time(self):
         captured, _ = self.fetch("60")

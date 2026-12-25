@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from datetime import MAXYEAR, datetime, timezone
+from email.utils import parsedate_to_datetime, parsedate_tz
 import hashlib
 import hmac
 import http.client
@@ -359,7 +359,9 @@ def _header_value(headers: Sequence[tuple[str, str]], name: str) -> str | None:
 def requested_retry_after(value: str | None) -> float | datetime | None:
     """Parse one Retry-After value as delta seconds or a UTC HTTP-date.
 
-    A missing, negative, non-finite, or malformed value requests no wait.
+    A missing, negative, non-finite, or malformed value requests no wait.  A
+    number or date too large to represent is ``math.inf``: longer than any wait
+    a policy can allow.
     """
 
     if value is None:
@@ -367,14 +369,30 @@ def requested_retry_after(value: str | None) -> float | datetime | None:
     try:
         seconds = float(value)
     except ValueError:
+        return _requested_retry_date(value)
+    if seconds == math.inf and any(character.isdigit() for character in value):
+        # Digits that overflow, unlike the literal "inf", are a real wait.
+        return math.inf
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def _requested_retry_date(value: str) -> float | datetime | None:
+    try:
+        moment = parsedate_to_datetime(value)
+    except (IndexError, OverflowError, TypeError, ValueError):
         try:
-            moment = parsedate_to_datetime(value)
-            if moment.tzinfo is None:
-                moment = moment.replace(tzinfo=timezone.utc)
-            return moment.astimezone(timezone.utc)
+            parsed = parsedate_tz(value)
         except (IndexError, OverflowError, TypeError, ValueError):
             return None
-    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+        return math.inf if parsed is not None and parsed[0] > MAXYEAR else None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    try:
+        return moment.astimezone(timezone.utc)
+    except OverflowError:
+        # Only an offset on the last day of year 9999 or the first day of year
+        # 1 overflows; the first is beyond every wait, the second long past.
+        return math.inf if moment.year == MAXYEAR else None
 
 
 def _recorded_response_headers(
@@ -5584,6 +5602,10 @@ def _replay_pmc_wire_attempts(registry, policy, request_payload, receipt):
         EgressGateway._response_controls(None, response, policy)
         if ordinal < len(attempts):
             expected_delay = EgressGateway._retry_delay(None, response, ordinal, policy)
+            if requested_retry_after(framing.get("retry-after")) == math.inf:
+                # Captures signed before such a wait ended the retries used the
+                # plain backoff. The gateway no longer issues them.
+                expected_delay = _retry_backoff_floor(policy, ordinal)
             if (response.status_code not in policy.retry_statuses or expected_delay is None
                     or attempt["retry_delay_seconds"] != expected_delay):
                 refuse()
