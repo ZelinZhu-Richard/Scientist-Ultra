@@ -11,6 +11,10 @@
 /state/
 /.scientist-one-*.lock
 
+# Private working material: review packets, topic work, logs, machine paths.
+/workspace/
+/holdout/
+
 # Local agent/app configuration may contain private context or machine paths.
 /.agents/
 /.codex/

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -22,6 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 class NewExternalCheckpointNegativeRoutingTests(unittest.TestCase):
     def setUp(self):
+        fixtures.use_isolated_project_root(self, sys.modules[__name__])
         self.orchestrator = ScientistOneOrchestrator(PROJECT_ROOT)
         self.owner = fixtures._CliFixtureOwner(PROJECT_ROOT)
         self.addCleanup(self.owner.archive)

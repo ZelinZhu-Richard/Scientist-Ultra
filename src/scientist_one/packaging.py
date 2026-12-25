@@ -96,6 +96,7 @@ TRUSTED_SOURCE_ABSOLUTE_REFERENCES = frozenset(
         b"/usr/bin/python3",  # fixed interpreter for the bounded fixture
         b"/usr/bin/sandbox-exec",  # macOS REQUIRED isolation launcher
         b"/usr/bin/vm_stat",
+        b"/usr/bin/xcode-select",  # locates the system Python for REQUIRED isolation
         b"/usr/sbin/sysctl",
         b"/usr/sbin/system_profiler",
         b"/dev/null",  # isolated runner standard-input source

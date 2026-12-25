@@ -87,6 +87,11 @@ from scientist_one.statistics import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def setUpModule() -> None:
+    # Git-ignored, so a fresh clone does not have it.
+    (ROOT / ".scientist-one-build" / "tmp").mkdir(parents=True, exist_ok=True)
 HASHES = {name: hashlib.sha256(name.encode()).hexdigest() for name in (
     "split", "code", "config", "blind", "release", "holdout", "result",
 )}

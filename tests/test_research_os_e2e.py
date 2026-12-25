@@ -749,6 +749,56 @@ class ResearchOSEndToEndTests(unittest.TestCase):
             ):
                 run_research_os_fixture(root, run_id=run_id)
 
+    def test_retained_discovery_branches_never_cite_another_branch_output(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="scientist-one-vnext-discovery-citations-"
+        ) as raw_root:
+            root = Path(raw_root)
+            _copy_fixture_tree(root)
+            run_id = "vnext-discovery-citations"
+            # Discovery is complete when domain validation starts, so the slow
+            # later phases are not needed to inspect its frozen snapshot.
+            with (
+                mock.patch.object(
+                    research_os_module,
+                    "_run_domain_validation",
+                    side_effect=RuntimeError("stop after discovery"),
+                ),
+                self.assertRaisesRegex(RuntimeError, "stop after discovery"),
+            ):
+                run_research_os_fixture(root, run_id=run_id)
+
+            registry = ArtifactRegistry(root, f"runs/{run_id}/registry")
+            records = registry.verify_all(raise_on_error=True).records
+            snapshot_record = self._one_record(records, "discovery_state_snapshot")
+            snapshot = json.loads(registry.get_bytes(snapshot_record.sha256))
+            branches = snapshot["snapshot"]["branches"]
+            self.assertEqual(
+                {branch["status"] for branch in branches},
+                {"PROMOTED", "NEGATIVE_RESULT", "NULL_RESULT"},
+            )
+            cited = [
+                seed["output_sha256"]
+                for branch in branches
+                for seed in branch["evidence"]["seeds"]
+            ]
+            self.assertEqual(len(cited), 9)
+            self.assertEqual(len(set(cited)), 9)
+            self.assertLessEqual(set(cited), set(snapshot_record.parent_artifacts))
+            for branch in branches:
+                if branch["status"] == "PROMOTED":
+                    continue
+                for seed in branch["evidence"]["seeds"]:
+                    outcome = json.loads(registry.get_bytes(seed["output_sha256"]))
+                    self.assertIs(outcome["executed"], False)
+                    self.assertIs(outcome["scientific_evidence"], False)
+                    self.assertEqual(outcome["seed"], seed["seed"])
+                    self.assertEqual(outcome["metric"], seed["metric"])
+                    self.assertEqual(outcome["status"], seed["status"])
+                    self.assertIn("no worker ran", seed["reason"])
+
     def test_hash_consistent_wrong_manifest_metric_fails_semantic_recomputation(
         self,
     ) -> None:

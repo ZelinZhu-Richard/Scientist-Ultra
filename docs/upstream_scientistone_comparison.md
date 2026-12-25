@@ -24,11 +24,13 @@
 
 ### THIS_REPOSITORY evidence
 
-#### Independently reproduced pre-vNext foundation
+#### Historical reported pre-vNext foundation
 
-| Evidence class | Verified local fact | Evidence |
+These results were reported on 2026-08-29. The original 364-test suite is missing, so the test counts below cannot be rerun and are not current verification.
+
+| Evidence class | Historical reported result | Evidence |
 |---|---|---|
-| `FACT_FROM_ARTIFACT` | The isolated test suite passed 364/364 with no failure, error, skip, expected failure, or unexpected success. | [`baseline_before_vnext.md` — Test baseline](baseline_before_vnext.md#test-baseline) |
+| `FACT_FROM_ARTIFACT` | The isolated test suite was reported as passing 364/364 with no failure, error, skip, expected failure, or unexpected success. | [`baseline_before_vnext.md` — Test baseline](baseline_before_vnext.md#test-baseline) |
 | `FACT_FROM_ARTIFACT` | Fifteen of fifteen architecture controls passed after stale report bindings were explicitly repaired; the targeted validator passed 4/4. | [`baseline_before_vnext.md` — Architecture-control baseline](baseline_before_vnext.md#architecture-control-baseline) |
 | `FACT_FROM_ARTIFACT` | The final pre-documentation project audit passed for 899 files with zero findings and zero lockfiles after a root `.DS_Store` was quarantined without deletion. | [`baseline_before_vnext.md` — Audit, security, and dependency baseline](baseline_before_vnext.md#audit-security-and-dependency-baseline) |
 | `FACT_FROM_ARTIFACT` | A fresh deterministic demonstration reached `READY_FOR_HUMAN_REVIEW` / `COMPLETE_DEMO_ONLY`, with 21 ledger events and 58 artifacts; it remained `DEMO_RESEARCH_PACKAGE` and `NOVELTY_UNVERIFIED`. | [`baseline_before_vnext.md` — CLI and deterministic demonstration](baseline_before_vnext.md#cli-and-deterministic-demonstration) |

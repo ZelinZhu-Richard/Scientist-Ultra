@@ -5006,6 +5006,7 @@ def _run_discovery(
         or promoted.promotion_receipt_sha256 is None
     ):
         raise RuntimeError("checked discovery branch did not survive fresh promotion")
+    synthetic_outcomes: list[ArtifactRecord] = []
     for suffix, status, metric in (
         ("negative", SeedStatus.NEGATIVE, 0.40),
         ("null", SeedStatus.NULL, 0.50),
@@ -5027,6 +5028,32 @@ def _run_discovery(
                 metadata={"fixture_notice": FIXTURE_NOTICE, "synthetic_outcome": suffix},
             )
         )
+        # No worker ran for these branches. Each observation cites its own
+        # labelled record, never the output of the executed positive branch.
+        branch_outcomes = {
+            seed: _put_json(
+                registry,
+                {
+                    "executed": False,
+                    "fixture_notice": FIXTURE_NOTICE,
+                    "method_identity": f"retained-{suffix}-control",
+                    "metric": metric,
+                    "schema_version": "SCIENTIST_ONE_SYNTHETIC_DISCOVERY_OUTCOME_V1",
+                    "scientific_evidence": False,
+                    "seed": seed,
+                    "status": status.value,
+                    "synthetic_outcome": suffix,
+                },
+                logical_type="discovery_synthetic_outcome",
+                origin=(
+                    f"declared synthetic {suffix} outcome for retention testing; "
+                    "no experiment ran"
+                ),
+                creator_role=Role.ORCHESTRATOR,
+            )
+            for seed in (7, 11, 19)
+        }
+        synthetic_outcomes.extend(branch_outcomes.values())
         engine.record_result(
             proposal.branch_id,
             BranchEvidence(
@@ -5035,8 +5062,11 @@ def _run_discovery(
                         seed,
                         status,
                         metric,
-                        seed_hashes[seed],
-                        reason=f"explicitly retained {suffix} system-fixture outcome",
+                        branch_outcomes[seed].sha256,
+                        reason=(
+                            f"explicitly retained synthetic {suffix} "
+                            "system-fixture outcome; no worker ran"
+                        ),
                     )
                     for seed in (7, 11, 19)
                 )
@@ -5059,6 +5089,7 @@ def _run_discovery(
                 record.sha256 for record in experiments.primary.output_artifacts
             ),
             *(record.sha256 for record in check_records.values()),
+            *(record.sha256 for record in synthetic_outcomes),
             promoted.evaluation_receipt_sha256,
             promoted.promotion_receipt_sha256,
         ),

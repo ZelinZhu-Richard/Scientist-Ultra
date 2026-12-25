@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -12,6 +14,7 @@ from scientist_one.errors import (
     UnsafeSerializationError,
 )
 from scientist_one.models import ApprovalRequest
+from scientist_one.packaging import _contains_forbidden_boundary_text
 from scientist_one import security as security_module
 from scientist_one.security import (
     PathPolicy,
@@ -339,6 +342,124 @@ class InputSecurityTests(ProjectTempCase):
         file_labels = scan_file_for_secrets(self.root, path)
         self.assertEqual(labels, file_labels)
         self.assertNotIn(token, repr(labels))
+
+    def test_secret_scanner_detects_quoted_keys_and_provider_formats(self) -> None:
+        # Synthetic values are assembled at run time so this source stays clean.
+        value = "Zq7" * 8
+        cases: list[tuple[str, str]] = []
+        for name in (
+            "api_key", "apiKey", "openai_api_key", "access_token", "auth_token",
+            "refresh_token", "client_secret", "secret_access_key", "password",
+            "db.password", "passphrase", "secret", "token",
+        ):
+            for text in (
+                f'{{"{name}": "{value}"}}',
+                f"{{'{name}' : '{value}'}}",
+                f'"{name}": {value}\n',
+                f'{{\\"{name}\\":\\"{value}\\"}}',
+            ):
+                cases.append(("quoted_secret_assignment", text))
+        alnum = "Ab3" * 16
+        cases += [
+            ("provider_api_key", "sk-" + "ant-" + "api03-" + alnum),
+            ("provider_api_key", "sk-" + "proj-" + alnum),
+            ("provider_api_key", "sk-" + alnum),
+            ("huggingface_token", "hf" + "_" + alnum[:34]),
+            ("github_token", "github" + "_pat_" + alnum[:22] + "_" + alnum),
+            *(("github_token", f"gh{kind}" + "_" + alnum[:36]) for kind in "pousr"),
+            ("google_api_key", "AI" + "za" + alnum[:35]),
+            ("aws_access_key", "AK" + "IA" + "Q7" * 8),
+            ("aws_secret_key", "aws_secret" + "_access_key = " + alnum[:40]),
+            ("slack_token", "xo" + "xb-" + "123456789012-" + alnum),
+            ("authorization_credential", "Authorization: " + "Bearer " + value),
+            ("authorization_credential", '{"authorization": "' + "bearer " + value + '"}'),
+            *(
+                ("private_key", "-----BEGIN " + kind + "PRIVATE KEY-----")
+                for kind in ("", "RSA ", "EC ", "DSA ", "OPENSSH ", "ENCRYPTED ")
+            ),
+        ]
+        for label, text in cases:
+            with self.subTest(label=label, prefix=text[:12]):
+                self.assertIn(label, detect_secret_patterns(text))
+                self.assertIn(
+                    label, security_module.detect_secret_patterns_in_bytes(text.encode())
+                )
+                self.assertTrue(_contains_forbidden_boundary_text(text.encode()))
+
+    def test_secret_scanner_ignores_common_non_secret_text(self) -> None:
+        for text in (
+            '"review_outcome_token": review.outcome_token,',
+            '"idempotency_key": "' + "a1" * 20 + '"',
+            '"checkpoint_token": "requeue-admission-token"',
+            '"api_key": null, "password": "", "token": "short"',
+            '"api_key": settings.provider_api_key_name',
+            "Authorization: Bearer ${PROVIDER_TOKEN}",
+            "risk-specific task-unsupported-role-with-a-long-hyphenated-slug",
+            "hf_model_name_with_many_words_in_one_identifier",
+            "-----BEGIN PUBLIC KEY-----",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(detect_secret_patterns(text), ())
+
+    def test_secret_scanner_ignores_plain_json_numbers_under_secret_keys(self) -> None:
+        for number in (
+            0.1234567890123456,
+            -0.1234567890123456,
+            1.234567890123456e-05,
+            1.234567890123456e300,
+            1.2345678901234567e-05,
+            0.00012345678901234567,
+        ):
+            for key in ("token", "secret", "valid_token"):
+                for text in (
+                    json.dumps({key: number, "n": 1}),
+                    json.dumps({"n": 1, key: number}, indent=2),
+                    json.dumps([{key: number}]),
+                    f'"{key}": {number!r}',
+                ):
+                    with self.subTest(text=text):
+                        self.assertEqual(detect_secret_patterns(text), ())
+                        self.assertFalse(
+                            _contains_forbidden_boundary_text(text.encode())
+                        )
+
+    def test_secret_scanner_still_flags_values_that_only_resemble_numbers(self) -> None:
+        digits = "1234567890" * 4
+        for value in (
+            '"0.1234567890123456"',
+            '"' + digits[:20] + '"',
+            digits,
+            "0" + digits[:18],
+            digits[:16] + "abcdef",
+            digits[:16] + "!suffix",
+            digits[:16] + " suffix",
+            "0." + digits[:16] + "." + digits[:4],
+            "0." + digits[:16] + "e",
+            "+" + digits[:16],
+        ):
+            text = '{"token": ' + value + ', "n": 1}'
+            with self.subTest(text=text):
+                self.assertIn("quoted_secret_assignment", detect_secret_patterns(text))
+        for key in ("token", "password", "api_key", "client_secret"):
+            for value in ("1234567890123456", "1234567890123456789"):
+                text = json.dumps({key: int(value), "n": 1})
+                with self.subTest(text=text):
+                    self.assertIn(
+                        "quoted_secret_assignment", detect_secret_patterns(text)
+                    )
+
+    def test_secret_scanner_is_linear_on_one_long_hostile_line(self) -> None:
+        # Unbounded backtracking on 2 MiB would take hours, not seconds.
+        for seed in (
+            '"', "\\", " ", "a", '"password" ', '"password": "aaaa', "authorization ",
+            "sk-ant-a", "aws_secret_access_key ", "password" + " " * 4000,
+            '"token": 0.', '"token": 1', '"token": 0.' + "1" * 64 + " " * 63,
+        ):
+            line = (seed * (2 * 1024 * 1024 // len(seed) + 1))[: 2 * 1024 * 1024]
+            with self.subTest(seed=seed[:20]):
+                started = time.perf_counter()
+                detect_secret_patterns(line)
+                self.assertLess(time.perf_counter() - started, 20)
 
     def test_malformed_utf8_cannot_suppress_ascii_secret_detection(self) -> None:
         marker = ("api" + "_" + "key").encode("ascii")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -8,7 +9,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from scientist_one import gates, scientific_design
 from scientist_one.artifacts import ArtifactRecord, ArtifactRegistry
+from scientist_one.bounded_mean_inference import ConditionalSignResult
+from scientist_one.errors import ValidationError
 from scientist_one.experiments import (
     AblationResult as ManifestAblationResult,
     EvidenceClass,
@@ -52,6 +56,7 @@ from scientist_one.scientific_design import (
     CHECKED_SUPERIORITY_SCIENTIFIC_PURPOSE,
     CHECKED_SUPERIORITY_STATISTICS_SCHEMA,
     CHECKED_UNIT_SEED_AGGREGATION_ALGORITHM_V1,
+    MAX_CHECKED_SUPERIORITY_UNITS,
     PROXY_INFERENCE_EVIDENCE_SCHEMA,
     PROXY_INFERENCE_VALIDATION_METHOD,
     BaselineExclusion,
@@ -83,6 +88,7 @@ from scientist_one.scientific_design import (
     register_scientific_result_state_projections,
     record_scientific_design_freeze,
     record_scientific_result_observed,
+    require_checked_superiority_promotion,
     require_frozen_evaluation_contract,
     require_scientific_result_promotion_authority,
     require_scientific_result_state_projections,
@@ -584,7 +590,7 @@ def _registered_inputs(
     exact_sign_p = (
         1.0
         if candidate_value == baseline_value
-        else 2.0 / (2 ** len(candidate_values))
+        else max(math.ulp(0.0), 2 / (1 << len(candidate_values)))
     )
     statistics_value = {
         "schema_version": CHECKED_SUPERIORITY_STATISTICS_SCHEMA,
@@ -756,11 +762,12 @@ def _attempt_checked(values: dict[str, object], **changes: object) -> None:
     )
 
 
-def _result_promotion_candidate(values: dict[str, object]) -> dict[str, object]:
-    registry: ArtifactRegistry = values["registry"]  # type: ignore[assignment]
+def _checked_superiority_identity(
+    values: dict[str, object],
+) -> CheckedSuperiorityPromotion:
     contract: EvaluationContract = values["contract"]  # type: ignore[assignment]
     exact_sign_p = 2.0 / (2 ** 24)
-    checked = CheckedSuperiorityPromotion(
+    return CheckedSuperiorityPromotion(
         receipt_id="checked-superiority-result-1",
         contract_artifact_sha256=values["contract_record"].sha256,  # type: ignore[union-attr]
         contract_sha256=contract.sha256,
@@ -791,6 +798,11 @@ def _result_promotion_candidate(values: dict[str, object]) -> dict[str, object]:
         evaluator_version="1.0",
         scientific_evidence_eligible=True,
     )
+
+
+def _result_promotion_candidate(values: dict[str, object]) -> dict[str, object]:
+    registry: ArtifactRegistry = values["registry"]  # type: ignore[assignment]
+    checked = _checked_superiority_identity(values)
     checked_record = _put_json(
         registry,
         checked.to_dict(),
@@ -2018,6 +2030,143 @@ class CheckedSuperiorityBoundaryTests(unittest.TestCase):
                 "no supported backend-produced.*attestation",
             ):
                 _attempt_checked(values)
+
+    def test_persisted_receipt_is_compared_before_the_backend_blocker(self) -> None:
+        with TemporaryDirectory() as directory:
+            values = _registered_inputs(Path(directory))
+            registry: ArtifactRegistry = values["registry"]  # type: ignore[assignment]
+            honest = _checked_superiority_identity(values)
+            context = gates._DimensionResolutionContext(None, None, None, None, None)
+
+            def put(receipt: CheckedSuperiorityPromotion) -> str:
+                return _put_json(
+                    registry,
+                    receipt.to_dict(),
+                    logical_type="checked_superiority_promotion",
+                    role=Role.CLAIM_VERIFIER,
+                    parents=receipt.source_artifact_hashes,
+                ).sha256
+
+            def require(digest: str) -> None:
+                require_checked_superiority_promotion(
+                    registry,
+                    receipt_artifact_sha256=digest,
+                    contract=values["contract"],  # type: ignore[arg-type]
+                )
+
+            honest_hash = put(honest)
+            with self.assertRaisesRegex(
+                ScientificPromotionError, "no supported backend-produced"
+            ):
+                require(honest_hash)
+            self.assertEqual(
+                gates._resolve_checked_comparison_component_authority(
+                    registry, honest_hash, context
+                ),
+                (gates.DimensionStatus.PASS, honest.source_artifact_hashes),
+            )
+            for name, changes in (
+                (
+                    "statistics",
+                    {
+                        "improvement_effect": 0.123,
+                        "confidence_low": 0.1,
+                        "confidence_high": 0.2,
+                        "adjusted_p_value": 1e-9,
+                    },
+                ),
+                ("sample size", {"sample_size": 4096}),
+                ("candidate value", {"candidate_value": 0.75}),
+                ("baseline", {"baseline_id": "baseline-other"}),
+                ("evaluator version", {"evaluator_version": "2.0"}),
+                ("record hash", {"aggregate_record_hash": "a" * 64}),
+            ):
+                with self.subTest(changed=name):
+                    forged_hash = put(replace(honest, **changes))
+                    with self.assertRaisesRegex(
+                        ScientificPromotionError, "deterministic re-resolution"
+                    ):
+                        require(forged_hash)
+                    with self.assertRaisesRegex(
+                        ValidationError, "deterministic re-resolution"
+                    ):
+                        gates._resolve_checked_comparison_component_authority(
+                            registry, forged_hash, context
+                        )
+
+    def test_checked_receipt_with_reordered_parents_is_refused(self) -> None:
+        with TemporaryDirectory() as directory:
+            values = _registered_inputs(Path(directory))
+            receipt = _checked_superiority_identity(values)
+            record = _put_json(
+                values["registry"],
+                receipt.to_dict(),
+                logical_type="checked_superiority_promotion",
+                role=Role.CLAIM_VERIFIER,
+                parents=tuple(reversed(receipt.source_artifact_hashes)),
+            )
+            with self.assertRaisesRegex(
+                ScientificPromotionError, "reordered source parents"
+            ):
+                require_checked_superiority_promotion(
+                    values["registry"],  # type: ignore[arg-type]
+                    receipt_artifact_sha256=record.sha256,
+                    contract=values["contract"],  # type: ignore[arg-type]
+                )
+
+    def test_checked_unit_bound_is_the_documented_numeric_bound(self) -> None:
+        for units in (513, 1024, MAX_CHECKED_SUPERIORITY_UNITS):
+            with self.subTest(units=units), TemporaryDirectory() as directory:
+                values = _registered_inputs(Path(directory), units_per_seed=units)
+                with self.assertRaisesRegex(
+                    ScientificPromotionError, "no supported backend-produced"
+                ):
+                    _attempt_checked(values)
+        with TemporaryDirectory() as directory:
+            values = _registered_inputs(
+                Path(directory), units_per_seed=MAX_CHECKED_SUPERIORITY_UNITS + 1
+            )
+            with self.assertRaisesRegex(
+                ScientificPromotionError, "paired unit IDs exceeds 4096 entries"
+            ):
+                _attempt_checked(values)
+
+    def test_sign_p_value_is_exact_across_the_whole_unit_bound(self) -> None:
+        recompute = scientific_design._recompute_two_sided_sign_p_value
+
+        def differences(positive: int, negative: int, ties: int = 0):
+            return (1.0,) * positive + (-1.0,) * negative + (0.0,) * ties
+
+        for positive, negative, ties, expected in (
+            (0, 0, 7, 1.0),
+            (24, 0, 0, 2.0**-23),
+            (0, 24, 3, 2.0**-23),
+            (3, 1, 0, 0.625),
+            (5, 5, 0, 1.0),
+            (1023, 0, 0, 2.0**-1022),
+            (1024, 0, 0, 2.0**-1023),
+            (1075, 0, 0, math.ulp(0.0)),
+            (4096, 0, 0, math.ulp(0.0)),
+            (2048, 2048, 0, 1.0),
+        ):
+            with self.subTest(positive=positive, negative=negative, ties=ties):
+                self.assertEqual(
+                    recompute(differences(positive, negative, ties)), expected
+                )
+        for positive, negative in ((600, 424), (540, 500), (2200, 1896), (4000, 96)):
+            with self.subTest(positive=positive, negative=negative):
+                total = positive + negative
+                exact = Fraction(
+                    2 * sum(math.comb(total, i) for i in range(negative + 1)),
+                    2**total,
+                )
+                actual = recompute(differences(positive, negative))
+                self.assertEqual(actual, max(float(exact), math.ulp(0.0)))
+                reference = ConditionalSignResult(positive, negative, 0)
+                self.assertLessEqual(actual, reference.p_value_upper)
+                self.assertGreaterEqual(
+                    actual, math.nextafter(reference.p_value_upper, 0.0)
+                )
 
     def test_arbitrary_eligibility_json_and_boolean_flips_never_promote(self) -> None:
         for value in (True, False):

@@ -194,8 +194,8 @@ def clean_time_series() -> TimeSeriesValidityEvidence:
     return TimeSeriesValidityEvidence(
         windows=(
             TimeSeriesWindow("series-1", "fold-1", SplitRole.TRAIN, 0, 9),
-            TimeSeriesWindow("series-1", "fold-1", SplitRole.VALIDATION, 10, 19),
-            TimeSeriesWindow("series-1", "fold-1", SplitRole.TEST, 20, 29),
+            TimeSeriesWindow("series-1", "fold-1", SplitRole.VALIDATION, 12, 19),
+            TimeSeriesWindow("series-1", "fold-1", SplitRole.TEST, 22, 29),
         ),
         forecast_horizon_steps=5,
         evaluated_horizon_steps=5,
@@ -206,6 +206,7 @@ def clean_time_series() -> TimeSeriesValidityEvidence:
         rolling_origin_evaluated=True,
         horizon_metrics_reported=True,
         evaluator_window_frozen_before_results=True,
+        window_step_size=1,
     )
 
 
@@ -913,6 +914,147 @@ class TimeSeriesAdapterTests(unittest.TestCase):
                 "TS_EVALUATOR_WINDOW_GAMING",
             }.issubset(_codes(outcome))
         )
+
+    def _embargo_status(self, *windows, **changes) -> DomainValidityStatus:
+        outcome = TimeSeriesAdapter().evaluate(
+            replace(
+                clean_time_series(),
+                windows=tuple(TimeSeriesWindow(*window) for window in windows),
+                **changes,
+            )
+        )
+        checks = {item.machine_code: item.status for item in outcome.checks}
+        status = checks.pop("TS_LABEL_HORIZON_LEAKAGE")
+        self.assertEqual(set(checks.values()), {DomainValidityStatus.PASS})
+        self.assertIs(outcome.status, status)
+        return status
+
+    def test_declared_embargo_must_exist_between_the_windows(self) -> None:
+        declared = {"label_horizon_steps": 10, "embargo_steps": 10}
+        train = ("a", "fold-1", SplitRole.TRAIN, 0, 99)
+        for start, step, expected in (
+            (100, 1, DomainValidityStatus.FAIL),
+            (109, 1, DomainValidityStatus.FAIL),
+            (110, 1, DomainValidityStatus.PASS),
+            (110, 2, DomainValidityStatus.FAIL),
+            (110, None, DomainValidityStatus.BLOCKED),
+        ):
+            with self.subTest(start=start, step=step):
+                self.assertIs(
+                    self._embargo_status(
+                        train,
+                        ("a", "fold-1", SplitRole.TEST, start, start + 20),
+                        window_step_size=step,
+                        **declared,
+                    ),
+                    expected,
+                )
+        day = 86_400.0
+        for days, expected in (
+            (2, DomainValidityStatus.FAIL),
+            (3, DomainValidityStatus.PASS),
+        ):
+            with self.subTest(days=days):
+                self.assertIs(
+                    self._embargo_status(
+                        ("a", "fold-1", SplitRole.TRAIN, 0, 9 * day),
+                        ("a", "fold-1", SplitRole.HOLDOUT, (9 + days) * day, 20 * day),
+                        window_step_size=day,
+                    ),
+                    expected,
+                )
+
+    def _fine_step_statuses(self, base, step, distance, bound) -> set:
+        declared = {"label_horizon_steps": 5, "embargo_steps": 5}
+        return {
+            self._embargo_status(
+                ("a", "fold-1", SplitRole.TRAIN, base, bound(offset)),
+                (
+                    "a",
+                    "fold-1",
+                    SplitRole.TEST,
+                    bound(offset + distance),
+                    bound(offset + distance + 20),
+                ),
+                window_step_size=step,
+                **declared,
+            )
+            for offset in range(1, 301)
+        }
+
+    def test_fine_steps_on_large_bounds_never_pass_one_step_short(self) -> None:
+        second, day = 1_700_000_000, 60_000
+        for name, base, step, bound in (
+            ("ms, divided", second, 0.001, lambda n: (second * 1000 + n) / 1000),
+            ("ms, added", second, 0.001, lambda n: second + n * 0.001),
+            ("minute, divided", day, 1 / 1440, lambda n: (day * 1440 + n) / 1440),
+            ("minute, added", day, 1 / 1440, lambda n: day + n * (1 / 1440)),
+            ("minute, multiplied", day, 1 / 1440, lambda n: (day * 1440 + n) * (1 / 1440)),
+        ):
+            for distance, expected in (
+                (4, DomainValidityStatus.FAIL),
+                (5, DomainValidityStatus.FAIL),
+                (6, DomainValidityStatus.PASS),
+            ):
+                with self.subTest(name=name, distance=distance):
+                    self.assertEqual(
+                        self._fine_step_statuses(base, step, distance, bound),
+                        {expected},
+                    )
+
+    def test_steps_finer_than_the_bounds_can_express_never_pass_short(self) -> None:
+        base = 1_700_000_000
+        statuses = self._fine_step_statuses(
+            base, 1e-6, 5, lambda n: (base * 10**6 + n) / 10**6
+        )
+        self.assertNotIn(DomainValidityStatus.PASS, statuses)
+        self.assertIn(DomainValidityStatus.BLOCKED, statuses)
+
+    def test_large_integer_bounds_are_compared_exactly(self) -> None:
+        base = 1_700_000_000 * 10**9
+        for distance, expected in (
+            (5, DomainValidityStatus.FAIL),
+            (6, DomainValidityStatus.PASS),
+        ):
+            with self.subTest(distance=distance):
+                self.assertEqual(
+                    self._fine_step_statuses(base, 1, distance, lambda n: base + n),
+                    {expected},
+                )
+
+    def test_one_adjacent_fold_is_not_hidden_by_a_separated_fold(self) -> None:
+        self.assertIs(
+            self._embargo_status(
+                ("a", "fold-1", SplitRole.TRAIN, 0, 9),
+                ("a", "fold-1", SplitRole.TEST, 20, 29),
+                ("a", "fold-2", SplitRole.TRAIN, 0, 29),
+                ("a", "fold-2", SplitRole.TEST, 30, 39),
+            ),
+            DomainValidityStatus.FAIL,
+        )
+
+    def test_embargo_without_comparable_windows_is_blocked(self) -> None:
+        for windows in (
+            (
+                ("a", "fold-1", SplitRole.TRAIN, 0, 200),
+                ("b", "fold-1", SplitRole.TEST, 0, 20),
+            ),
+            (("a", "fold-1", SplitRole.TRAIN, 0, 200),),
+            (
+                ("a", "fold-1", SplitRole.TRAIN, 0, 9),
+                ("a", "fold-1", SplitRole.TEST, 20, 29),
+                ("b", "fold-1", SplitRole.TEST, 0, 20),
+            ),
+        ):
+            with self.subTest(windows=windows):
+                self.assertIs(
+                    self._embargo_status(*windows), DomainValidityStatus.BLOCKED
+                )
+
+    def test_window_step_size_must_be_positive_and_finite(self) -> None:
+        for value in (0, -1, float("nan"), float("inf"), True, "1"):
+            with self.subTest(value=value), self.assertRaises(DomainInputError):
+                replace(clean_time_series(), window_step_size=value)
 
     def test_unavailable_horizon_drift_and_rolling_origin_evidence_blocks(self) -> None:
         incomplete = replace(

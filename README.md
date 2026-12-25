@@ -242,14 +242,16 @@ The full baseline, including reproduction, custody, packaging, repair, and audit
 
 ## Final verification freeze
 
-Current305-input technical fixtures are closed: vNext run
+The305-input September24 technical fixtures are closed for the source they ran on: vNext run
 `vnext-final-current-20260924T042350Z-ac8bcf3968d00c17` has342 artifacts/67 events/
 40 canonical objects; legacy run `run-20260924T044518Z-166217a8bd` has75 artifacts/
 22 events and238 private package files. Exact hashes and independently scoped
 selected tests are in the [current measured table](docs/VNEXT_FINAL_VERIFICATION.md#current-d083-checkpoint--september24-2026).
 Four architecture-packet validators pass both runtimes, but architecture remains
 5 scopedPASS/8PARTIAL/1BLOCKED/1PENDING. Whole-suite, scientific and final-audit
-acceptance remain unresolved. No source-dependent lifecycle rerun is pending.
+acceptance remain unresolved. Source, script and test files changed after those
+runs, so they are evidence for the earlier source only. A lifecycle rerun on the
+current source is still needed.
 
 The qualified recovered31-input baseline and146 reconstructed methods are
 published separately on `codex/recovered-baseline`, tagged

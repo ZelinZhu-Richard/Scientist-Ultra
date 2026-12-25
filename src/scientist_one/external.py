@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import MAXYEAR, datetime, timezone
+from email.utils import parsedate_to_datetime, parsedate_tz
 import hashlib
 import hmac
 import http.client
@@ -143,6 +144,27 @@ _FORBIDDEN_CALLER_HEADERS = frozenset(
         "transfer-encoding",
     }
 )
+# Response fields that frame, decode, redirect, or schedule the exchange.  A
+# repeated or empty one is ambiguous and stays refused; any other response field
+# may legally repeat or be empty (for example Set-Cookie, Vary, or Link).
+_SINGLETON_RESPONSE_HEADERS = frozenset(
+    {
+        "connection",
+        "content-encoding",
+        "content-length",
+        "content-range",
+        "content-type",
+        "host",
+        "location",
+        "proxy-connection",
+        "retry-after",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+_COOKIE_RESPONSE_HEADERS = frozenset({"set-cookie", "set-cookie2"})
 _DEFAULT_RECORDED_RESPONSE_HEADERS = (
     "content-type",
     "content-length",
@@ -310,9 +332,11 @@ def _headers(
         name, value = item
         if not isinstance(name, str) or not _HEADER_RE.fullmatch(name):
             raise EgressPolicyError("invalid header name")
-        value = _bounded_text(value, "header value", maximum=8192)
         lowered = name.lower()
-        if lowered in seen:
+        repeatable = not caller_supplied and lowered not in _SINGLETON_RESPONSE_HEADERS
+        if not (repeatable and value == ""):
+            value = _bounded_text(value, "header value", maximum=8192)
+        if lowered in seen and not repeatable:
             raise EgressPolicyError("duplicate headers are ambiguous")
         if caller_supplied and lowered in _FORBIDDEN_CALLER_HEADERS:
             raise EgressDeniedError("caller-controlled authorization or transport header is forbidden")
@@ -330,6 +354,62 @@ def _header_value(headers: Sequence[tuple[str, str]], name: str) -> str | None:
     if len(matches) > 1:
         raise EgressDeniedError("duplicate response control header is ambiguous")
     return matches[0] if matches else None
+
+
+def requested_retry_after(value: str | None) -> float | datetime | None:
+    """Parse one Retry-After value as delta seconds or a UTC HTTP-date.
+
+    A missing, negative, non-finite, or malformed value requests no wait.  A
+    number or date too large to represent is ``math.inf``: longer than any wait
+    a policy can allow.
+    """
+
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        return _requested_retry_date(value)
+    if seconds == math.inf and any(character.isdigit() for character in value):
+        # Digits that overflow, unlike the literal "inf", are a real wait.
+        return math.inf
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def _requested_retry_date(value: str) -> float | datetime | None:
+    try:
+        moment = parsedate_to_datetime(value)
+    except (IndexError, OverflowError, TypeError, ValueError):
+        try:
+            parsed = parsedate_tz(value)
+        except (IndexError, OverflowError, TypeError, ValueError):
+            return None
+        return math.inf if parsed is not None and parsed[0] > MAXYEAR else None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    try:
+        return moment.astimezone(timezone.utc)
+    except OverflowError:
+        # Only an offset on the last day of year 9999 or the first day of year
+        # 1 overflows; the first is beyond every wait, the second long past.
+        return math.inf if moment.year == MAXYEAR else None
+
+
+def _recorded_response_headers(
+    headers: Sequence[tuple[str, str]],
+    policy: EgressPolicy,
+) -> dict[str, str]:
+    """Return the policy-recorded fields, combining repeats without loss."""
+
+    recorded: dict[str, str] = {}
+    for name, value in headers:
+        lowered = name.lower()
+        if lowered not in policy.recorded_response_headers or not value:
+            continue
+        recorded[lowered] = (
+            f"{recorded[lowered]}, {value}" if lowered in recorded else value
+        )
+    return dict(sorted(recorded.items()))
 
 
 def _safe_hash(value: bytes) -> str:
@@ -447,6 +527,8 @@ class EgressPolicy:
                 raise EgressPolicyError(f"{label} contains an invalid name")
         if any(value in _FORBIDDEN_CALLER_HEADERS for value in request_headers):
             raise EgressPolicyError("request header allowlist contains a transport-owned header")
+        if any(value in _COOKIE_RESPONSE_HEADERS for value in recorded_headers):
+            raise EgressPolicyError("response cookies cannot be recorded")
         object.__setattr__(self, "allowed_request_headers", request_headers)
         object.__setattr__(self, "recorded_response_headers", recorded_headers)
 
@@ -2144,7 +2226,8 @@ def _build_pmc_framed_response_reader():
                     refuse()
                 name, value = field(raw)
                 lowered = name.lower()
-                if lowered in names or lowered in header_names or lowered in trailer_controls:
+                if (not value or lowered in names or lowered in header_names
+                        or lowered in trailer_controls):
                     refuse()
                 names.add(lowered)
                 trailers.append((name, value))
@@ -2675,6 +2758,7 @@ def _build_stdlib_https_send() -> Callable[..., TransportResponse]:
     exact_header_re = _HEADER_RE
     exact_media_type_re = _MEDIA_TYPE_RE
     exact_forbidden_headers = _FORBIDDEN_CALLER_HEADERS
+    exact_singleton_headers = _SINGLETON_RESPONSE_HEADERS
     exact_sequence_type = Sequence
     exact_max_headers = MAX_HEADERS
     exact_max_header_bytes = MAX_HEADER_BYTES
@@ -2709,6 +2793,7 @@ def _build_stdlib_https_send() -> Callable[..., TransportResponse]:
         ("_HEADER_RE", exact_header_re),
         ("_MEDIA_TYPE_RE", exact_media_type_re),
         ("_FORBIDDEN_CALLER_HEADERS", exact_forbidden_headers),
+        ("_SINGLETON_RESPONSE_HEADERS", exact_singleton_headers),
         ("Sequence", exact_sequence_type),
         ("TransportResponse", exact_response_type),
         ("EgressDeniedError", exact_egress_denied),
@@ -2996,6 +3081,7 @@ def _build_transport_authority_classifier() -> Callable[[object], str]:
     exact_header_re = _HEADER_RE
     exact_media_type_re = _MEDIA_TYPE_RE
     exact_forbidden_headers = _FORBIDDEN_CALLER_HEADERS
+    exact_singleton_headers = _SINGLETON_RESPONSE_HEADERS
     exact_sequence_type = Sequence
     exact_egress_denied = EgressDeniedError
     exact_egress_policy_error = EgressPolicyError
@@ -3067,6 +3153,7 @@ def _build_transport_authority_classifier() -> Callable[[object], str]:
             and _HEADER_RE is exact_header_re
             and _MEDIA_TYPE_RE is exact_media_type_re
             and _FORBIDDEN_CALLER_HEADERS is exact_forbidden_headers
+            and _SINGLETON_RESPONSE_HEADERS is exact_singleton_headers
             and Sequence is exact_sequence_type
             and EgressDeniedError is exact_egress_denied
             and EgressPolicyError is exact_egress_policy_error
@@ -3175,6 +3262,7 @@ class GatewayResult:
     body: bytes = field(default=b"", repr=False)
     content_decoding_artifact: ArtifactRecord | None = None
     decoded_body: bytes | None = field(default=None, repr=False)
+    retry_after: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -3976,20 +4064,31 @@ class EgressGateway:
         response: TransportResponse | None,
         attempt: int,
         policy: EgressPolicy,
-    ) -> float:
+        *,
+        wall_unix_seconds: float | None = None,
+    ) -> float | None:
+        """Return the wait before a retry, or ``None`` when it may not happen.
+
+        A server wait is never shortened: one longer than the policy maximum
+        ends the retries.  An HTTP-date needs a wall clock, so without one (as
+        in signed replay, which cannot recompute that wait) it also ends them.
+        """
+
         exponential = _retry_backoff_floor(policy, attempt)
         if response is None:
             return exponential
-        retry_after = _header_value(response.headers, "retry-after")
-        if retry_after is None:
+        requested = requested_retry_after(
+            _header_value(response.headers, "retry-after")
+        )
+        if requested is None:
             return exponential
-        try:
-            value = float(retry_after)
-        except ValueError:
-            return exponential
-        if not math.isfinite(value) or value < 0:
-            return exponential
-        return min(policy.backoff_maximum_seconds, max(exponential, value))
+        if isinstance(requested, datetime):
+            if wall_unix_seconds is None:
+                return None
+            requested = requested.timestamp() - wall_unix_seconds
+        if requested > policy.backoff_maximum_seconds:
+            return None
+        return max(exponential, requested)
 
     @_admit_gateway_execute
     def execute(
@@ -4809,7 +4908,19 @@ class EgressGateway:
                 response.status_code in policy.retry_statuses
                 and attempt < policy.maximum_attempts
             ):
-                retry_delay = self._retry_delay(response, attempt, policy)
+                retry_delay = self._retry_delay(
+                    response,
+                    attempt,
+                    policy,
+                    wall_unix_seconds=None if wire_selected else time.time(),
+                )
+                if retry_delay is None or (
+                    retry_delay > _retry_backoff_floor(policy, attempt)
+                    and attempt_completed + retry_delay >= deadline_monotonic
+                ):
+                    # The server asked for a longer wait than policy or the
+                    # deadline allows. Report this response; never retry early.
+                    break
                 attempts[-1]["retry_delay_seconds"] = retry_delay
                 wait_for_retry(
                     delay=retry_delay,
@@ -4983,11 +5094,7 @@ class EgressGateway:
         captured_at = self._timestamp()
         final_observed = observe_time(require_remaining=True)
         observe_transport_authority()
-        recorded_headers = {
-            name.lower(): value
-            for name, value in response.headers
-            if name.lower() in policy.recorded_response_headers
-        }
+        recorded_headers = _recorded_response_headers(response.headers, policy)
         receipt_payload: dict[str, object] = {
             "schema_version": EGRESS_RESPONSE_RECEIPT_SCHEMA,
             "kind": "EXTERNAL_RESPONSE_RECEIPT",
@@ -5003,7 +5110,7 @@ class EgressGateway:
             "status_code": response.status_code,
             "content_type": content_type,
             "body_size": len(response.body),
-            "headers": dict(sorted(recorded_headers.items())),
+            "headers": recorded_headers,
             "attempts": attempts,
             "captured_at": captured_at,
             "network_used": network_used,
@@ -5098,6 +5205,7 @@ class EgressGateway:
             body=response.body,
             content_decoding_artifact=decoding_artifact,
             decoded_body=decoded_body,
+            retry_after=recorded_headers.get("retry-after"),
         )
 
     def parse_json(self, result: GatewayResult) -> Any:
@@ -5493,7 +5601,13 @@ def _replay_pmc_wire_attempts(registry, policy, request_payload, receipt):
             refuse()
         EgressGateway._response_controls(None, response, policy)
         if ordinal < len(attempts):
-            if response.status_code not in policy.retry_statuses or attempt["retry_delay_seconds"] != EgressGateway._retry_delay(None, response, ordinal, policy):
+            expected_delay = EgressGateway._retry_delay(None, response, ordinal, policy)
+            if requested_retry_after(framing.get("retry-after")) == math.inf:
+                # Captures signed before such a wait ended the retries used the
+                # plain backoff. The gateway no longer issues them.
+                expected_delay = _retry_backoff_floor(policy, ordinal)
+            if (response.status_code not in policy.retry_statuses or expected_delay is None
+                    or attempt["retry_delay_seconds"] != expected_delay):
                 refuse()
         cumulative += len(raw)
         if type(attempt["cumulative_bytes"]) is not int or attempt["cumulative_bytes"] != cumulative:
@@ -5773,8 +5887,7 @@ def _prepare_audited_transport_execution_claim(
             "issued_at": captured_at,
         }
         if wire_selected:
-            if receipt.get("headers") != dict(sorted((name.lower(), value) for name, value in response.headers
-                                                     if name.lower() in policy_snapshot.recorded_response_headers)):
+            if receipt.get("headers") != _recorded_response_headers(response.headers, policy_snapshot):
                 return None
             _replay_pmc_wire_attempts(registry, policy_snapshot, request_payload, receipt)
             unsigned.update(schema_version=PMC_WIRE_AUTHORITY_SCHEMA,
@@ -7022,5 +7135,6 @@ __all__ = [
     "TransportFailure",
     "TransportResponse",
     "UNVERIFIED_TRANSPORT_AUTHORITY",
+    "requested_retry_after",
     "require_audited_live_transport_execution",
 ]

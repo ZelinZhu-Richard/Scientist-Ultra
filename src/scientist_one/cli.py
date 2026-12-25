@@ -172,6 +172,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
         return 2
+    from .errors import ScientistOneError
     from .orchestrator import OrchestrationError, ScientistOneOrchestrator
     from .packaging import PackagingError
     from .reproduction import ReproductionError
@@ -180,7 +181,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     try:
         result = _dispatch(ScientistOneOrchestrator(arguments.root), arguments)
-    except (OrchestrationError, PackagingError, ReproductionError, OSError, ValueError, RuntimeError) as exc:
+    except (ScientistOneError, OrchestrationError, PackagingError, ReproductionError, OSError, ValueError, RuntimeError) as exc:
         print(
             json.dumps(
                 {

@@ -34,6 +34,11 @@ from scientist_one.calibration import (
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
+def setUpModule() -> None:
+    # Git-ignored, so a fresh clone does not have it.
+    (PROJECT_ROOT / ".scientist-one-build" / "tmp").mkdir(parents=True, exist_ok=True)
+
+
 class CalibrationFixtureTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

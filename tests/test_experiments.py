@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from scientist_one.artifacts import ArtifactRegistry
+from scientist_one.errors import PathSecurityError
 from scientist_one.experiments import (
     AcceleratorKind,
     CachePolicy,
@@ -27,6 +28,7 @@ from scientist_one.experiments import (
     FakeGPUCloudBackend,
     FrozenRunSpec,
     GPUCloudCapabilities,
+    LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES,
     LocalMacBackend,
     LocalMacExecutionMode,
     NetworkUseStatus,
@@ -376,6 +378,35 @@ class ComputeProfileTests(unittest.TestCase):
                 bytes_per_sample=64 * 1024**2,
                 worker_overhead_bytes=256 * 1024**2,
             )
+
+    def test_default_local_memory_budget_is_a_replayable_assumption(self) -> None:
+        # The default is a fixed planning budget. A host probe here would make
+        # persisted plans impossible to recompute during later verification.
+        self.assertEqual(LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES, 2 * 1024**3)
+        self.assertIn(
+            "LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES", LocalMacBackend.__doc__ or ""
+        )
+        run_spec = spec("run-assumed-memory")
+        with tempfile.TemporaryDirectory() as directory:
+            backend = LocalMacBackend(
+                directory,
+                allowed_executables=("/usr/bin/true",),
+                execution_runner=lambda *_: ExecutionResult(1),
+                execution_mode=LocalMacExecutionMode.INJECTED_DIAGNOSTIC,
+            )
+            receipt = backend.submit(run_spec, idempotency_key="assumed-memory")
+        self.assertEqual(
+            receipt.execution_plan_sha256,
+            plan_adaptive_execution(
+                run_spec.compute_profile,
+                run_spec.resource_estimate,
+                observed_available_memory_bytes=LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES,
+                pending_tasks=len(run_spec.seeds),
+                bytes_per_sample=run_spec.bytes_per_sample,
+                worker_overhead_bytes=run_spec.worker_overhead_bytes,
+                concurrency_cap=1,
+            ).sha256,
+        )
 
     def test_run_spec_binds_scientific_and_compute_controls_separately(self) -> None:
         local = spec("run-local-project")
@@ -762,6 +793,520 @@ class LocalMacControlTests(unittest.TestCase):
             )
             with self.assertRaises(ExperimentError):
                 recovered_backend.resume(first.job_id)
+
+    @staticmethod
+    def _diagnostic_backend(root, runner) -> LocalMacBackend:
+        return LocalMacBackend(
+            root,
+            allowed_executables=("/usr/bin/true",),
+            execution_runner=runner,
+            execution_mode=LocalMacExecutionMode.INJECTED_DIAGNOSTIC,
+        )
+
+    def _never_running_backend(self, root) -> LocalMacBackend:
+        return self._diagnostic_backend(
+            root, lambda *_: self.fail("recovery must not execute")
+        )
+
+    @staticmethod
+    def _write_bound_checkpoint(run_spec, job_directory, environment) -> None:
+        (job_directory / "checkpoint.json").write_bytes(
+            canonical_json_bytes(
+                {
+                    "run_id": run_spec.run_id,
+                    "spec_sha256": run_spec.sha256,
+                    "execution_plan_sha256": environment[
+                        "SCIENTIST_ONE_EXECUTION_PLAN_SHA256"
+                    ],
+                }
+            )
+            + b"\n"
+        )
+
+    @staticmethod
+    def _outcome_path(job_directory: Path) -> Path:
+        return job_directory.with_name(job_directory.name + ".outcome.json")
+
+    def test_recorded_failure_with_valid_outputs_never_recovers_as_success(self) -> None:
+        # Every runner leaves a complete valid manifest and a valid checkpoint.
+        def raising(*_):
+            raise RuntimeError("late runner failure")
+
+        for label, finish, state, reason in (
+            ("exit", lambda *_: ExecutionResult(7), RunState.FAILED, "PROCESS_EXIT:7"),
+            (
+                "timeout",
+                lambda *_: ExecutionResult(0, timed_out=True),
+                RunState.FAILED,
+                "WALL_CLOCK_TIMEOUT",
+            ),
+            (
+                "exception",
+                raising,
+                RunState.FAILED,
+                "EXECUTION_EXCEPTION:RuntimeError",
+            ),
+            (
+                "cancelled",
+                lambda backend, job_id: (
+                    backend.cancel(job_id),
+                    ExecutionResult(0),
+                )[1],
+                RunState.CANCELLED,
+                "CANCELLED_BY_CALLER",
+            ),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+
+                def runner(run_spec, job_directory, environment):
+                    write_manifest(run_spec, job_directory)
+                    self._write_bound_checkpoint(run_spec, job_directory, environment)
+                    return finish(backend, job_directory.name)
+
+                backend = self._diagnostic_backend(root, runner)
+                run_spec = spec(f"run-restart-{label}")
+                receipt = backend.submit(run_spec, idempotency_key=label)
+                self.assertEqual(receipt.state, state)
+
+                fresh = self._never_running_backend(root)
+                recovered = fresh.recover(run_spec, idempotency_key=f"{label}-again")
+                self.assertEqual(recovered.state, state)
+                self.assertFalse(recovered.cache_hit)
+                self.assertIn(reason, fresh.reconcile(receipt.job_id).reason or "")
+                with self.assertRaises(ExperimentIntegrityError):
+                    fresh.collect(receipt.job_id)
+                with self.assertRaises(ExperimentError):
+                    fresh.resume(receipt.job_id)
+
+    def test_refused_output_stays_refused_after_a_later_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def runner(_run_spec, job_directory, _environment):
+                (job_directory / "output-manifest.json").write_bytes(b"{}\n")
+                return ExecutionResult(0)
+
+            backend = self._diagnostic_backend(root, runner)
+            run_spec = spec("run-repaired-output")
+            receipt = backend.submit(run_spec, idempotency_key="repaired-output")
+            self.assertEqual(receipt.state, RunState.INVALID_OUTPUT)
+            write_manifest(run_spec, backend._jobs[receipt.job_id].directory)
+            recovered = self._never_running_backend(root).recover(
+                run_spec, idempotency_key="repaired-output-again"
+            )
+            self.assertEqual(recovered.state, RunState.INVALID_OUTPUT)
+
+    def test_failed_resume_with_valid_outputs_never_recovers_as_success(self) -> None:
+        def raising():
+            raise ExperimentIntegrityError("descendant kept running")
+
+        for label, finish in (
+            ("exit", lambda: ExecutionResult(3)),
+            ("raise", raising),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                attempts = 0
+
+                def runner(run_spec, job_directory, environment):
+                    nonlocal attempts
+                    attempts += 1
+                    self._write_bound_checkpoint(run_spec, job_directory, environment)
+                    if attempts == 1:
+                        return ExecutionResult(75)
+                    write_manifest(run_spec, job_directory)
+                    return finish()
+
+                backend = self._diagnostic_backend(root, runner)
+                run_spec = spec(f"run-resume-{label}")
+                receipt = backend.submit(run_spec, idempotency_key=label)
+                self.assertEqual(receipt.state, RunState.PREEMPTED)
+                self.assertFalse(
+                    self._outcome_path(backend._jobs[receipt.job_id].directory).exists()
+                )
+                try:
+                    self.assertEqual(
+                        backend.resume(receipt.job_id).state, RunState.FAILED
+                    )
+                except ExperimentIntegrityError:
+                    pass
+                recovered = self._never_running_backend(root).recover(
+                    run_spec, idempotency_key=f"{label}-again"
+                )
+                self.assertEqual(recovered.state, RunState.FAILED)
+
+    def test_repeated_recovery_and_resume_keep_every_log(self) -> None:
+        for legs in (3, 4):
+            with self.subTest(legs=legs), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                finished = 0
+
+                def runner(run_spec, job_directory, environment):
+                    nonlocal finished
+                    finished += 1
+                    if finished == legs:
+                        write_manifest(run_spec, job_directory)
+                        return ExecutionResult(0, stdout=b"last")
+                    self._write_bound_checkpoint(run_spec, job_directory, environment)
+                    return ExecutionResult(75, stdout=b"leg %d" % finished)
+
+                run_spec = spec(f"run-repeated-resume-{legs}")
+                backend = self._diagnostic_backend(root, runner)
+                receipt = backend.submit(run_spec, idempotency_key="first")
+                for leg in range(2, legs + 1):
+                    self.assertEqual(receipt.state, RunState.PREEMPTED)
+                    backend = self._diagnostic_backend(root, runner)
+                    backend.recover(run_spec, idempotency_key=f"leg-{leg}")
+                    receipt = backend.resume(receipt.job_id)
+                self.assertEqual(receipt.state, RunState.SUCCEEDED)
+                logs = backend._jobs[receipt.job_id].directory.glob("stdout*.log")
+                self.assertEqual(
+                    sorted(path.read_bytes() for path in logs),
+                    sorted([b"last", *(b"leg %d" % n for n in range(1, legs))]),
+                )
+                self.assertEqual(
+                    self._never_running_backend(root)
+                    .recover(run_spec, idempotency_key="after")
+                    .state,
+                    RunState.SUCCEEDED,
+                )
+
+    def test_resume_log_planted_by_an_earlier_leg_is_a_failure(self) -> None:
+        for name in ("stdout-resume-2.log", "stderr-resume-999999999.log"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+
+                def runner(run_spec, job_directory, environment):
+                    self._write_bound_checkpoint(run_spec, job_directory, environment)
+                    (job_directory / name).write_bytes(b"forged")
+                    return ExecutionResult(75, stdout=b"real")
+
+                run_spec = spec("run-planted-later-log")
+                with self.assertRaisesRegex(ExperimentIntegrityError, "resume logs"):
+                    self._diagnostic_backend(root, runner).submit(
+                        run_spec, idempotency_key="planted-later"
+                    )
+                self.assertEqual(
+                    self._never_running_backend(root)
+                    .recover(run_spec, idempotency_key="planted-later-again")
+                    .state,
+                    RunState.FAILED,
+                )
+
+    def test_resume_waiting_behind_another_backend_keeps_the_success(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            finished = 0
+
+            def runner(run_spec, job_directory, environment):
+                nonlocal finished
+                finished += 1
+                if finished == 1:
+                    self._write_bound_checkpoint(run_spec, job_directory, environment)
+                    return ExecutionResult(75, stdout=b"first")
+                self.assertEqual(finished, 2, "a finished job must not run again")
+                write_manifest(run_spec, job_directory)
+                return ExecutionResult(0, stdout=b"second")
+
+            run_spec = spec("run-waiting-resume")
+            waiting = self._diagnostic_backend(root, runner)
+            job_id = waiting.submit(run_spec, idempotency_key="waiting").job_id
+
+            def other_backend_first(timeout=None):
+                other = self._diagnostic_backend(root, runner)
+                other.recover(run_spec, idempotency_key="other")
+                self.assertEqual(other.resume(job_id).state, RunState.SUCCEEDED)
+                return True
+
+            with mock.patch.object(waiting, "_execution_slots") as slots:
+                slots.acquire.side_effect = other_backend_first
+                with self.assertRaisesRegex(ExperimentIntegrityError, "recover it"):
+                    waiting.resume(job_id)
+                slots.release.assert_called_once_with()
+            self.assertEqual(
+                self._never_running_backend(root)
+                .recover(run_spec, idempotency_key="waiting-again")
+                .state,
+                RunState.SUCCEEDED,
+            )
+
+    def test_checkpoint_changed_during_the_wait_is_not_resumed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            launches = 0
+
+            def runner(run_spec, job_directory, environment):
+                nonlocal launches
+                launches += 1
+                self._write_bound_checkpoint(run_spec, job_directory, environment)
+                return ExecutionResult(75)
+
+            backend = self._diagnostic_backend(root, runner)
+            job_id = backend.submit(
+                spec("run-changed-wait"), idempotency_key="changed-wait"
+            ).job_id
+            checkpoint = backend._jobs[job_id].directory / "checkpoint.json"
+
+            def change(timeout=None):
+                value = dict(safe_json_loads(checkpoint.read_bytes()))
+                checkpoint.write_bytes(canonical_json_bytes({**value, "step": 2}))
+                return True
+
+            with mock.patch.object(backend, "_execution_slots") as slots:
+                slots.acquire.side_effect = change
+                with self.assertRaisesRegex(ExperimentIntegrityError, "changed"):
+                    backend.resume(job_id)
+                slots.release.assert_called_once_with()
+            self.assertEqual(launches, 1)
+
+    def test_log_planted_during_a_resume_is_still_a_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def runner(run_spec, job_directory, environment):
+                self._write_bound_checkpoint(run_spec, job_directory, environment)
+                if (job_directory / "stdout.log").exists():
+                    for index in range(1, 6):
+                        (job_directory / f"stdout-resume-{index}.log").write_bytes(b"x")
+                return ExecutionResult(75, stdout=b"real")
+
+            run_spec = spec("run-planted-resume-log")
+            backend = self._diagnostic_backend(root, runner)
+            receipt = backend.submit(run_spec, idempotency_key="planted-resume")
+            with self.assertRaisesRegex(ExperimentIntegrityError, "resume logs"):
+                backend.resume(receipt.job_id)
+            self.assertEqual(
+                self._never_running_backend(root)
+                .recover(run_spec, idempotency_key="planted-resume-again")
+                .state,
+                RunState.FAILED,
+            )
+
+    def test_cancellation_while_waiting_for_a_slot_is_final(self) -> None:
+        for resumed in (False, True):
+            with self.subTest(resumed=resumed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+
+                def runner(run_spec, job_directory, environment):
+                    self._write_bound_checkpoint(run_spec, job_directory, environment)
+                    return ExecutionResult(75)
+
+                backend = self._diagnostic_backend(root, runner)
+                run_spec = spec("run-cancelled-in-queue")
+                if resumed:
+                    receipt = backend.submit(run_spec, idempotency_key="queued")
+                    self.assertEqual(receipt.state, RunState.PREEMPTED)
+
+                def cancel_then_time_out(timeout=None):
+                    (job_id,) = backend._jobs
+                    self.assertEqual(backend.cancel(job_id).state, RunState.CANCELLED)
+                    return False
+
+                with mock.patch.object(backend, "_execution_slots") as slots:
+                    slots.acquire.side_effect = cancel_then_time_out
+                    receipt = (
+                        backend.resume(receipt.job_id)
+                        if resumed
+                        else backend.submit(run_spec, idempotency_key="queued")
+                    )
+                self.assertEqual(receipt.state, RunState.CANCELLED)
+                with self.assertRaises(ExperimentError):
+                    backend.resume(receipt.job_id)
+                self.assertEqual(
+                    self._never_running_backend(root)
+                    .recover(run_spec, idempotency_key="queued-again")
+                    .state,
+                    RunState.CANCELLED,
+                )
+
+    def test_failed_log_publication_is_a_recorded_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def runner(run_spec, job_directory, environment):
+                write_manifest(run_spec, job_directory)
+                self._write_bound_checkpoint(run_spec, job_directory, environment)
+                (job_directory / "stdout.log").write_bytes(b"planted")
+                return ExecutionResult(75, stdout=b"real")
+
+            backend = self._diagnostic_backend(root, runner)
+            run_spec = spec("run-planted-log")
+            with self.assertRaises((PathSecurityError, OSError)):
+                backend.submit(run_spec, idempotency_key="planted-log")
+            fresh = self._never_running_backend(root)
+            recovered = fresh.recover(run_spec, idempotency_key="planted-log-again")
+            self.assertEqual(recovered.state, RunState.FAILED)
+            with self.assertRaises(ExperimentError):
+                fresh.resume(recovered.job_id)
+
+    def test_outputs_without_a_recorded_exit_are_refused(self) -> None:
+        # BaseException stands in for a parent killed after the worker wrote
+        # its outputs but before the parent could judge how the worker ended.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def runner(run_spec, job_directory, _environment):
+                write_manifest(run_spec, job_directory)
+                raise KeyboardInterrupt
+
+            run_spec = spec("run-parent-killed")
+            with self.assertRaises(KeyboardInterrupt):
+                self._diagnostic_backend(root, runner).submit(
+                    run_spec, idempotency_key="parent-killed"
+                )
+            with self.assertRaisesRegex(
+                ExperimentIntegrityError, "no recorded successful outcome"
+            ):
+                self._never_running_backend(root).recover(
+                    run_spec, idempotency_key="parent-killed-again"
+                )
+
+    def test_preempted_job_with_outputs_recovers_only_as_preempted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def runner(run_spec, job_directory, environment):
+                write_manifest(run_spec, job_directory)
+                self._write_bound_checkpoint(run_spec, job_directory, environment)
+                return ExecutionResult(75)
+
+            run_spec = spec("run-preempted-with-outputs")
+            receipt = self._diagnostic_backend(root, runner).submit(
+                run_spec, idempotency_key="preempted-with-outputs"
+            )
+            self.assertEqual(receipt.state, RunState.PREEMPTED)
+            recovered = self._never_running_backend(root).recover(
+                run_spec, idempotency_key="preempted-with-outputs-again"
+            )
+            self.assertEqual(recovered.state, RunState.PREEMPTED)
+
+    def test_malformed_or_substituted_job_outcome_refuses_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def runner(run_spec, job_directory, _environment):
+                write_manifest(run_spec, job_directory)
+                return ExecutionResult(0)
+
+            backend = self._diagnostic_backend(root, runner)
+            run_spec = spec("run-outcome-tamper")
+            receipt = backend.submit(run_spec, idempotency_key="outcome-tamper")
+            self.assertEqual(receipt.state, RunState.SUCCEEDED)
+            path = self._outcome_path(backend._jobs[receipt.job_id].directory)
+            original = path.read_bytes()
+            value = dict(safe_json_loads(original))
+            path.unlink()
+
+            def encoded(**changes) -> bytes:
+                return canonical_json_bytes({**value, **changes}) + b"\n"
+
+            for label, payload in (
+                ("empty", b""),
+                ("truncated", original[:-20]),
+                ("not-an-object", b"[]\n"),
+                ("not-canonical", original + b"\n"),
+                ("oversized", original + b" " * 70_000),
+                ("missing-field", b"{}\n"),
+                ("extra-field", encoded(extra=1)),
+                ("schema", encoded(schema_version="OTHER")),
+                ("other-job", encoded(job_id="local-other")),
+                ("other-spec", encoded(spec_sha256=digest("other"))),
+                ("other-plan", encoded(execution_plan_sha256=digest("other"))),
+                ("not-terminal", encoded(state="PREEMPTED", manifest_sha256=None)),
+                ("state-type", encoded(state=["FAILED"])),
+                ("reason-type", encoded(reason=1)),
+                ("evidence", encoded(scientific_evidence=True)),
+                ("no-manifest", encoded(manifest_sha256=None)),
+                ("other-manifest", encoded(manifest_sha256=digest("other"))),
+                ("failed-with-manifest", encoded(state="FAILED")),
+            ):
+                with self.subTest(label=label):
+                    path.write_bytes(payload)
+                    with self.assertRaises((ExperimentIntegrityError, PathSecurityError)):
+                        self._never_running_backend(root).recover(
+                            run_spec, idempotency_key=f"outcome-{label}"
+                        )
+                    path.unlink()
+            with self.subTest(label="absent"), self.assertRaises(ExperimentIntegrityError):
+                self._never_running_backend(root).recover(
+                    run_spec, idempotency_key="outcome-absent"
+                )
+            elsewhere = root / "outcome-copy.json"
+            elsewhere.write_bytes(original)
+            for label, link in (("symlink", path.symlink_to), ("hardlink", path.hardlink_to)):
+                with self.subTest(label=label):
+                    link(elsewhere)
+                    with self.assertRaises(PathSecurityError):
+                        self._never_running_backend(root).recover(
+                            run_spec, idempotency_key=f"outcome-{label}"
+                        )
+                    path.unlink()
+            path.write_bytes(original)
+            self.assertEqual(
+                self._never_running_backend(root)
+                .recover(run_spec, idempotency_key="outcome-restored")
+                .state,
+                RunState.SUCCEEDED,
+            )
+
+    def test_worker_cannot_plant_a_successful_job_outcome(self) -> None:
+        for exit_code in (0, 7):
+            with (
+                self.subTest(exit_code=exit_code),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+
+                def runner(run_spec, job_directory, environment):
+                    write_manifest(run_spec, job_directory)
+                    manifest = (job_directory / "output-manifest.json").read_bytes()
+                    self._outcome_path(job_directory).write_bytes(
+                        canonical_json_bytes(
+                            {
+                                "schema_version": (
+                                    "SCIENTIST_ONE_LOCAL_MAC_JOB_OUTCOME_V1"
+                                ),
+                                "job_id": job_directory.name,
+                                "spec_sha256": run_spec.sha256,
+                                "execution_plan_sha256": environment[
+                                    "SCIENTIST_ONE_EXECUTION_PLAN_SHA256"
+                                ],
+                                "state": "SUCCEEDED",
+                                "reason": None,
+                                "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+                                "scientific_evidence": False,
+                            }
+                        )
+                        + b"\n"
+                    )
+                    return ExecutionResult(exit_code)
+
+                backend = self._diagnostic_backend(root, runner)
+                run_spec = spec(f"run-planted-outcome-{exit_code}")
+                with self.assertRaisesRegex(
+                    ExperimentIntegrityError, "outcome could not be recorded"
+                ):
+                    backend.submit(run_spec, idempotency_key="planted")
+                recovered = self._never_running_backend(root).recover(
+                    run_spec, idempotency_key="planted-again"
+                )
+                self.assertEqual(recovered.state, RunState.FAILED)
+
+    def test_existing_job_outcome_blocks_a_new_submission(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            backend = self._diagnostic_backend(root, lambda *_: ExecutionResult(1))
+            run_spec = spec("run-outcome-append-only")
+            receipt = backend.submit(run_spec, idempotency_key="append-only")
+            job_directory = backend._jobs[receipt.job_id].directory
+            job_directory.rename(job_directory.with_name("moved-away"))
+            with self.assertRaisesRegex(
+                SubmissionConflictError, "outcome already exists"
+            ):
+                self._never_running_backend(root).submit(
+                    run_spec, idempotency_key="append-only-again"
+                )
 
     def test_local_backend_rejects_cloud_profile(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

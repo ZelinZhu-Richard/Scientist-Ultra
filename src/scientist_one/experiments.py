@@ -21,6 +21,7 @@ import hashlib
 import math
 import os
 from pathlib import Path, PurePath
+import re
 import secrets
 import shutil
 import signal
@@ -107,9 +108,14 @@ MAX_COMPUTE_MEMORY_BYTES = 16 * 1024**5
 MAX_COMPUTE_STORAGE_BYTES = 128 * 1024**5
 MAX_COMPUTE_CONCURRENCY = 256
 MAX_BATCH_SIZE = 1_000_000
+# Planning assumption, not a host measurement. Persisted execution plans are
+# later recomputed from this same value, so it must stay fixed.
+LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES = 2 * 1024**3
 LOCAL_PROCESS_TERM_GRACE_SECONDS = 0.5
 LOCAL_PROCESS_KILL_GRACE_SECONDS = 2.0
 LOCAL_MAC_SANDBOX_EXECUTABLE = "/usr/bin/sandbox-exec"
+LOCAL_MAC_SYSTEM_PYTHON_SHIM = "/usr/bin/python3"
+LOCAL_MAC_XCODE_SELECT_EXECUTABLE = "/usr/bin/xcode-select"
 LOCAL_MAC_ISOLATION_SCHEMA = "SCIENTIST_ONE_LOCAL_MAC_ISOLATION_LAUNCH_V1"
 LOCAL_MAC_SANDBOX_PROFILE_SCHEMA = "SCIENTIST_ONE_LOCAL_MAC_SEATBELT_PROFILE_V1"
 LOCAL_MAC_MAX_ISOLATED_LAUNCHES = 1_024
@@ -123,6 +129,9 @@ LOCAL_MAC_EXECUTION_INPUT_KINDS = (
     "evaluator",
 )
 LOCAL_MAC_EXECUTION_MODE_SCHEMA = "SCIENTIST_ONE_LOCAL_MAC_EXECUTION_MODE_V1"
+LOCAL_MAC_JOB_OUTCOME_SCHEMA = "SCIENTIST_ONE_LOCAL_MAC_JOB_OUTCOME_V1"
+LOCAL_MAC_MAX_JOB_OUTCOME_BYTES = 64 * 1024
+LOCAL_MAC_MAX_JOB_OUTCOME_REASON_CHARACTERS = 4 * 1024
 COMPUTE_ESCALATION_INPUT_SCHEMA = "SCIENTIST_ONE_COMPUTE_ESCALATION_INPUT_V1"
 COMPUTE_ESCALATION_PLAN_AUTHORITY_V1_SCHEMA = (
     "SCIENTIST_ONE_COMPUTE_ESCALATION_PLAN_AUTHORITY_V1"
@@ -283,6 +292,10 @@ class ExperimentError(ValidationError):
 
 class ExperimentIntegrityError(IntegrityError):
     """Experiment output no longer matches its frozen bindings."""
+
+
+class LocalDescendantProcessError(ExperimentIntegrityError):
+    """A local worker exited while processes in its own group kept running."""
 
 
 class SubmissionConflictError(ExperimentError):
@@ -1047,7 +1060,12 @@ def plan_adaptive_execution(
     worker_overhead_bytes: int,
     concurrency_cap: int | None = None,
 ) -> AdaptiveExecutionPlan:
-    """Deterministically choose memory, concurrency, and batch size."""
+    """Deterministically choose memory, concurrency, and batch size.
+
+    ``observed_available_memory_bytes`` is the caller's planning budget. This
+    function does not measure the host, and the plan does not record whether
+    the caller measured the value or assumed it.
+    """
 
     if not isinstance(profile, ComputeProfile) or not isinstance(estimate, ResourceEstimate):
         raise ExperimentError("adaptive planning requires typed profile and estimate")
@@ -2539,6 +2557,7 @@ class _LocalJob:
     execution_plan: AdaptiveExecutionPlan | None = None
     resumed_from_checkpoint_sha256: str | None = None
     execution_count: int = 0
+    resume_logs: frozenset[str] = frozenset()
     checkpoint_plan_bound: bool = False
     isolation_launch_evidence_sha256s: tuple[str, ...] = ()
     execution_mode: LocalMacExecutionMode = LocalMacExecutionMode.BOUND_BUILTIN
@@ -2634,6 +2653,12 @@ class LocalMacBackend:
     the intended launch for technical review; it is not proof against a
     coherent same-user path race. Scientific authority still belongs to the
     source-owned registry resolver above this backend.
+
+    ``observed_available_memory_bytes`` keeps its historical name, but its
+    default is the fixed ``LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES`` planning
+    budget. The backend never measures host memory, so a persisted plan is not
+    evidence that this memory was free. Live host admission belongs to the
+    resource controller.
     """
 
     backend_id = "local-mac"
@@ -2651,7 +2676,7 @@ class LocalMacBackend:
         *,
         allowed_executables: Iterable[str],
         execution_runner: ExecutionRunner | None = None,
-        observed_available_memory_bytes: int = 2 * 1024**3,
+        observed_available_memory_bytes: int = LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES,
         maximum_concurrency_cap: int = 1,
         queue_timeout_seconds: float = 30.0,
         validated_mps_artifact_sha256s: Iterable[str] = (),
@@ -3607,6 +3632,74 @@ class LocalMacBackend:
             raise ExperimentError("allowlisted target executable is not executable")
         return resolved
 
+    @staticmethod
+    def _isolated_python_image(launcher: Path) -> Path:
+        """Return the interpreter image that one Python launcher would execute.
+
+        Seatbelt admits exactly one executable. Apple's ``/usr/bin/python3``
+        shim and framework ``bin/python3`` launchers each execute a second
+        file, so an isolated launch must start with that final image. Following
+        the launcher here leaves the sandbox profile unchanged.
+        """
+
+        selected = launcher
+        if str(launcher) == LOCAL_MAC_SYSTEM_PYTHON_SHIM:
+            # Use the job's PATH-only environment, so that the caller's
+            # DEVELOPER_DIR cannot select a different interpreter.
+            try:
+                completed = subprocess.run(
+                    [LOCAL_MAC_XCODE_SELECT_EXECUTABLE, "-p"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env={"PATH": "/usr/bin:/bin"},
+                    timeout=5,
+                    check=False,
+                )
+            except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+                raise ExperimentError(
+                    "REQUIRED isolation cannot resolve the system Python shim"
+                ) from exc
+            developer_directory = Path(completed.stdout.rstrip("\n"))
+            if completed.returncode != 0 or not developer_directory.is_absolute():
+                raise ExperimentError(
+                    "REQUIRED isolation cannot resolve the system Python shim"
+                )
+            selected = developer_directory / "usr" / "bin" / "python3"
+        try:
+            image = selected.resolve(strict=True)
+            version_root = image.parent.parent
+            if (
+                image.parent.name == "bin"
+                and version_root.parent.name == "Versions"
+                and version_root.parent.parent.suffix == ".framework"
+            ):
+                image = (
+                    version_root / "Resources/Python.app/Contents/MacOS/Python"
+                ).resolve(strict=True)
+                if not image.is_relative_to(version_root):
+                    raise ExperimentError(
+                        "framework Python image is outside its framework version"
+                    )
+        except (OSError, RuntimeError) as exc:
+            raise ExperimentError(
+                "REQUIRED isolation cannot resolve the Python interpreter image"
+            ) from exc
+        if not image.is_file() or not os.access(image, os.X_OK):
+            raise ExperimentError(
+                "REQUIRED isolation Python interpreter image is not executable"
+            )
+        return image
+
+    def _resolve_launch_executable(self, spec: FrozenRunSpec) -> Path:
+        target = self._resolve_target_executable(spec)
+        if (
+            self._isolation_mode is LocalMacIsolationMode.REQUIRED
+            and Path(spec.argv[0]).name.lower().startswith("python")
+        ):
+            return self._isolated_python_image(target)
+        return target
+
     def _validate_required_target(self, spec: FrozenRunSpec) -> None:
         if self._isolation_mode is not LocalMacIsolationMode.REQUIRED:
             return
@@ -3623,6 +3716,7 @@ class LocalMacBackend:
             expected_kind="file",
             reject_hardlinks=True,
         )
+        self._resolve_launch_executable(spec)
 
     def _normalize_execution_input_paths(
         self,
@@ -3759,6 +3853,133 @@ class LocalMacBackend:
         finally:
             os.close(parent_fd)
         return self._root / parent_relative / job_id
+
+    @staticmethod
+    def _job_outcome_path(job_id: str) -> str:
+        # The record sits beside the job directory, not inside it, because the
+        # job directory is the one place an isolated worker may write.
+        return f".scientist-one-build/experiments/local-mac/{job_id}.outcome.json"
+
+    @staticmethod
+    def _job_outcome_bytes(job: _LocalJob) -> bytes:
+        assert job.execution_plan is not None
+        reason = job.reason
+        if reason is not None:
+            reason = reason.encode("ascii", "backslashreplace").decode("ascii")[
+                :LOCAL_MAC_MAX_JOB_OUTCOME_REASON_CHARACTERS
+            ]
+        return canonical_json_bytes(
+            {
+                "schema_version": LOCAL_MAC_JOB_OUTCOME_SCHEMA,
+                "job_id": job.job_id,
+                "spec_sha256": job.spec.sha256,
+                "execution_plan_sha256": job.execution_plan.sha256,
+                "state": job.state.value,
+                "reason": reason,
+                "manifest_sha256": (
+                    job.manifest_sha256
+                    if job.state is RunState.SUCCEEDED
+                    else None
+                ),
+                "scientific_evidence": False,
+            }
+        ) + b"\n"
+
+    def _record_job_outcome(self, job: _LocalJob) -> None:
+        """Persist the one terminal outcome of a job before a caller sees it.
+
+        ``recover()`` accepts outputs only with a recorded success, so losing
+        this record can refuse a good job but can never promote a failed one.
+        """
+
+        path = self._job_outcome_path(job.job_id)
+        with self._lock:
+            try:
+                atomic_write_bytes(
+                    self._root,
+                    path,
+                    self._job_outcome_bytes(job),
+                    immutable=True,
+                    mode=0o400,
+                )
+            except Exception as exc:
+                job.state = RunState.FAILED
+                job.reason = "JOB_OUTCOME_RECORD_FAILED"
+                job.manifest = None
+                job.manifest_sha256 = None
+                job.manifest_bytes = None
+                job.artifact_hashes = ()
+                # Another writer may have planted this name. Replace whatever is
+                # there with the failure, so a forged success cannot survive.
+                try:
+                    atomic_write_bytes(
+                        self._root,
+                        path,
+                        self._job_outcome_bytes(job),
+                        overwrite=True,
+                        mode=0o400,
+                    )
+                except (OSError, ValidationError):
+                    pass
+                raise ExperimentIntegrityError(
+                    "local job outcome could not be recorded"
+                ) from exc
+
+    def _load_job_outcome(self, job: _LocalJob) -> Mapping[str, Any] | None:
+        """Return the exact recorded outcome, or None when none was recorded."""
+
+        assert job.execution_plan is not None
+        payload = read_confined_bytes(
+            self._root,
+            self._job_outcome_path(job.job_id),
+            reject_hardlinks=True,
+            max_bytes=LOCAL_MAC_MAX_JOB_OUTCOME_BYTES,
+            missing_ok=True,
+        )
+        if payload is None:
+            return None
+        try:
+            value = safe_json_loads(
+                payload, max_bytes=LOCAL_MAC_MAX_JOB_OUTCOME_BYTES
+            )
+            if (
+                not isinstance(value, Mapping)
+                or set(value)
+                != {
+                    "schema_version",
+                    "job_id",
+                    "spec_sha256",
+                    "execution_plan_sha256",
+                    "state",
+                    "reason",
+                    "manifest_sha256",
+                    "scientific_evidence",
+                }
+                or value["schema_version"] != LOCAL_MAC_JOB_OUTCOME_SCHEMA
+                or value["job_id"] != job.job_id
+                or value["spec_sha256"] != job.spec.sha256
+                or value["execution_plan_sha256"] != job.execution_plan.sha256
+                or value["state"]
+                not in {
+                    RunState.SUCCEEDED.value,
+                    RunState.FAILED.value,
+                    RunState.CANCELLED.value,
+                    RunState.INVALID_OUTPUT.value,
+                }
+                or not isinstance(value["reason"], (str, type(None)))
+                or value["scientific_evidence"] is not False
+                or payload != canonical_json_bytes(value) + b"\n"
+            ):
+                raise ExperimentError("local job outcome fields are invalid")
+            if value["state"] == RunState.SUCCEEDED.value:
+                validate_sha256(value["manifest_sha256"], "outcome manifest SHA-256")
+            elif value["manifest_sha256"] is not None:
+                raise ExperimentError("unsuccessful outcome names a manifest")
+        except (ValidationError, TypeError) as exc:
+            raise ExperimentIntegrityError(
+                "persisted local job outcome is malformed"
+            ) from exc
+        return value
 
     @staticmethod
     def _read_held_descriptor(descriptor: int, *, maximum_bytes: int) -> bytes:
@@ -4068,7 +4289,7 @@ class LocalMacBackend:
             expected_kind="directory",
             allow_root=True,
         )
-        target_executable = self._resolve_target_executable(job.spec)
+        target_executable = self._resolve_launch_executable(job.spec)
         sandbox_executable = Path(LOCAL_MAC_SANDBOX_EXECUTABLE)
         profile = self._seatbelt_profile(
             job,
@@ -4141,6 +4362,9 @@ class LocalMacBackend:
             "scientific_evidence": False,
             "network_isolation_attested": False,
         }
+        requested_executable = self._resolve_target_executable(job.spec)
+        if requested_executable != target_executable:
+            evidence["requested_executable_path"] = str(requested_executable)
         atomic_write_bytes(
             self._root,
             relative_job / profile_name,
@@ -4287,7 +4511,7 @@ class LocalMacBackend:
                 raise ExperimentIntegrityError(
                     "isolated launch target argv is malformed"
                 )
-            target_executable = self._resolve_target_executable(job.spec)
+            target_executable = self._resolve_launch_executable(job.spec)
             expected_target_argv = (
                 (
                     str(target_executable),
@@ -4414,10 +4638,55 @@ class LocalMacBackend:
         timeout_seconds: float,
     ) -> bool:
         deadline = time.monotonic() + timeout_seconds
-        while cls._process_group_exists(process_group_id):
+        while True:
+            try:
+                if not cls._process_group_exists(process_group_id):
+                    return True
+            except ExperimentIntegrityError:
+                # macOS reports EPERM for a group whose remaining members are
+                # all unreaped zombies. Retry, but stay closed at the deadline.
+                if time.monotonic() >= deadline:
+                    raise
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.01)
+
+    @staticmethod
+    def _process_group_id_was_reused(active: _ActiveLocalProcess) -> bool:
+        """Return whether the reaped leader's number now names a foreign process.
+
+        The kernel does not reuse a PID while a process group with that number
+        still has members. A process that carries the reaped leader's PID thus
+        proves that the original group is empty and must not be signalled.
+        """
+
+        if active.process.returncode is None:
+            return False
+        try:
+            os.getpgid(active.process_group_id)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    @classmethod
+    def _terminate_surviving_descendants(cls, active: _ActiveLocalProcess) -> bool:
+        """Stop group members that outlive their reaped leader; report any found.
+
+        A helper that is already exiting gets the short termination grace.
+        Processes that moved to another process group are not observable here.
+        """
+
+        with active.termination_lock:
+            if cls._process_group_id_was_reused(
+                active
+            ) or cls._wait_for_process_group_exit(
+                active.process_group_id,
+                LOCAL_PROCESS_TERM_GRACE_SECONDS,
+            ):
+                return False
+        cls._terminate_process_group(active)
         return True
 
     @classmethod
@@ -4436,9 +4705,13 @@ class LocalMacBackend:
                 raise ExperimentIntegrityError(
                     "refusing to terminate an unvalidated or caller-owned process group"
                 )
+            if cls._process_group_id_was_reused(active):
+                return int(process.returncode)
+            # EPERM can mean that only zombies remain. The bounded liveness
+            # checks below still fail closed when the group does not go away.
             try:
                 os.killpg(process_group_id, signal.SIGTERM)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             if process.poll() is None:
                 try:
@@ -4451,7 +4724,7 @@ class LocalMacBackend:
             ):
                 try:
                     os.killpg(process_group_id, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
             if process.poll() is None:
                 try:
@@ -4505,7 +4778,7 @@ class LocalMacBackend:
                 launch_environment[
                     f"SCIENTIST_ONE_INPUT_{kind.upper()}_FD"
                 ] = str(descriptor)
-            target_executable = self._resolve_target_executable(spec)
+            target_executable = self._resolve_launch_executable(spec)
             exact_target_argv = (str(target_executable), *spec.argv[1:])
             if input_fds:
                 if set(input_fds) != set(LOCAL_MAC_EXECUTION_INPUT_KINDS):
@@ -4596,6 +4869,17 @@ class LocalMacBackend:
             if stdout_thread.is_alive() or stderr_thread.is_alive():
                 self._terminate_process_group(active)
                 raise ExperimentIntegrityError("subprocess log drain did not terminate")
+            if self._terminate_surviving_descendants(active) and returncode in {
+                0,
+                PREEMPTED_EXIT_CODE,
+            }:
+                with self._lock:
+                    cancelled = job.state is RunState.CANCELLED
+                if not cancelled:
+                    raise LocalDescendantProcessError(
+                        "local worker exited while descendant processes were "
+                        "still running; they were terminated"
+                    )
             result = ExecutionResult(
                 returncode=returncode,
                 stdout=captured.get("stdout", b""),
@@ -4758,6 +5042,10 @@ class LocalMacBackend:
             suffix = self._local_job_suffix()
             job_id = f"local-{spec.sha256[:20]}{suffix}"
             relative_directory = f".scientist-one-build/experiments/local-mac/{job_id}"
+            if os.path.lexists(self._root / self._job_outcome_path(job_id)):
+                raise SubmissionConflictError(
+                    "local job outcome already exists; use explicit recovery"
+                )
             directory = self._create_job_directory(job_id)
             staged_input_names, input_binding_sha256 = (
                 self._stage_execution_inputs(
@@ -4808,12 +5096,15 @@ class LocalMacBackend:
         acquired = self._execution_slots.acquire(timeout=self._queue_timeout_seconds)
         if not acquired:
             with self._lock:
-                job.state = RunState.FAILED
-                job.reason = "LOCAL_QUEUE_TIMEOUT"
+                if job.state is not RunState.CANCELLED:
+                    job.state = RunState.FAILED
+                    job.reason = "LOCAL_QUEUE_TIMEOUT"
+                self._record_job_outcome(job)
             return self._receipt(job)
         with self._lock:
             if job.state == RunState.CANCELLED:
                 self._execution_slots.release()
+                self._record_job_outcome(job)
                 return self._receipt(job)
             job.state = RunState.RUNNING
             job.execution_count += 1
@@ -4829,6 +5120,7 @@ class LocalMacBackend:
                 with self._lock:
                     job.state = RunState.FAILED
                     job.reason = f"EXECUTION_EXCEPTION:{type(exc).__name__}"
+                    self._record_job_outcome(job)
                 if isinstance(exc, (ExperimentError, ExperimentIntegrityError, PathSecurityError)):
                     raise
                 return self._receipt(job)
@@ -4844,6 +5136,11 @@ class LocalMacBackend:
         job directory for the exact frozen spec, revalidates the persisted spec
         and adaptive plan, and then verifies either all returned artifacts or a
         bound checkpoint.  It never retries work and never selects a backend.
+
+        Returned artifacts count only with this backend's recorded success for
+        the same manifest bytes.  A recorded failure is rehydrated as that
+        failure.  With no record, for example after the parent was killed
+        before it observed the worker's exit, outputs alone are refused.
         """
 
         if not isinstance(spec, FrozenRunSpec):
@@ -4972,8 +5269,16 @@ class LocalMacBackend:
             max_bytes=MAX_OUTPUT_MANIFEST_BYTES,
             missing_ok=True,
         )
-        if manifest_payload is not None:
+        outcome = self._load_job_outcome(job)
+        if outcome is not None and outcome["state"] != RunState.SUCCEEDED.value:
+            job.state = RunState(outcome["state"])
+            job.reason = f"RECOVERED_RECORDED_OUTCOME:{outcome['reason']}"
+        elif outcome is not None:
             self._capture_and_validate_manifest(job, first_capture=True)
+            if job.manifest_sha256 != outcome["manifest_sha256"]:
+                raise ExperimentIntegrityError(
+                    "output manifest differs from the recorded job outcome"
+                )
             job.state = RunState.SUCCEEDED
             job.reason = (
                 "RECOVERED_INJECTED_DIAGNOSTIC_UNTESTED_UNPROMOTABLE"
@@ -5014,6 +5319,10 @@ class LocalMacBackend:
             ) = self._bound_checkpoint_sha256(job)
             job.state = RunState.PREEMPTED
             job.reason = "RECOVERED_BOUND_CHECKPOINT"
+        elif manifest_payload is not None:
+            raise ExperimentIntegrityError(
+                "persisted outputs have no recorded successful outcome"
+            )
         else:
             raise ExperimentError("no completed outputs or checkpoint are available for recovery")
 
@@ -5085,6 +5394,35 @@ class LocalMacBackend:
         *,
         log_suffix: str,
     ) -> SubmissionReceipt:
+        """Judge one finished worker; an error while judging is a failure too.
+
+        The worker can write in its job directory, so it can make the log
+        publication fail.  Without a record, a checkpoint that it left there
+        would let a new backend resume the job as if it had been preempted.
+        """
+
+        try:
+            return self._judge_execution(job, result, log_suffix=log_suffix)
+        except Exception as exc:
+            with self._lock:
+                if job.reason != "JOB_OUTCOME_RECORD_FAILED":
+                    if job.state is not RunState.CANCELLED:
+                        job.state = RunState.FAILED
+                        job.reason = f"FINALIZATION_EXCEPTION:{type(exc).__name__}"
+                    self._record_job_outcome(job)
+            raise
+
+    def _judge_execution(
+        self,
+        job: _LocalJob,
+        result: ExecutionResult,
+        *,
+        log_suffix: str,
+    ) -> SubmissionReceipt:
+        # Only this backend names resume logs.  One that appeared while the
+        # worker ran is forged, whichever resume it pretends to describe.
+        if self._resume_log_names(job) != job.resume_logs:
+            raise ExperimentIntegrityError("worker changed the resume logs of its job")
         spec = job.spec
         job_id = job.job_id
         stdout_name = f"stdout{log_suffix}.log"
@@ -5106,6 +5444,7 @@ class LocalMacBackend:
             # runner returns afterward.  In particular, a late valid manifest
             # cannot turn cancelled work back into scientific evidence.
             if job.state == RunState.CANCELLED:
+                self._record_job_outcome(job)
                 return self._receipt(job)
             if result.timed_out:
                 job.state = RunState.FAILED
@@ -5158,7 +5497,39 @@ class LocalMacBackend:
                 except (ValidationError, ExperimentIntegrityError, PathSecurityError) as exc:
                     job.state = RunState.INVALID_OUTPUT
                     job.reason = f"OUTPUT_INVALID:{type(exc).__name__}:{exc}"
+            # A preempted job is not terminal: it may still be resumed.
+            if job.state is not RunState.PREEMPTED:
+                self._record_job_outcome(job)
         return self._receipt(job)
+
+    @staticmethod
+    def _resume_log_names(job: _LocalJob) -> frozenset[str]:
+        try:
+            names = os.listdir(job.directory)
+        except OSError as exc:
+            raise ExperimentIntegrityError(
+                "local job directory cannot be enumerated"
+            ) from exc
+        return frozenset(
+            name
+            for name in names
+            if name.casefold().startswith(("stdout-resume-", "stderr-resume-"))
+        )
+
+    @staticmethod
+    def _next_resume_log_index(job: _LocalJob) -> int:
+        """Return an index after every resume log that was there before launch.
+
+        A recovered job starts counting launches again, so the count alone
+        would name the log of an earlier resume.
+        """
+
+        used = [
+            int(match.group(1))
+            for name in job.resume_logs
+            if (match := re.fullmatch(r"std(?:out|err)-resume-([0-9]{1,9})\.log", name))
+        ]
+        return max(job.execution_count, *used, 1) + 1
 
     def resume(self, job_id: str) -> SubmissionReceipt:
         """Explicitly continue one preempted job from its bound checkpoint."""
@@ -5181,16 +5552,34 @@ class LocalMacBackend:
         acquired = self._execution_slots.acquire(timeout=self._queue_timeout_seconds)
         if not acquired:
             with self._lock:
-                job.state = RunState.PREEMPTED
-                job.reason = "LOCAL_RESUME_QUEUE_TIMEOUT"
+                if job.state is RunState.CANCELLED:
+                    self._record_job_outcome(job)
+                else:
+                    job.state = RunState.PREEMPTED
+                    job.reason = "LOCAL_RESUME_QUEUE_TIMEOUT"
             return self._receipt(job)
         with self._lock:
             if job.state == RunState.CANCELLED:
                 self._execution_slots.release()
+                self._record_job_outcome(job)
                 return self._receipt(job)
+            try:
+                # Another backend may have resumed the job during the wait.
+                if self._load_job_outcome(job) is not None:
+                    raise ExperimentIntegrityError(
+                        "job outcome was recorded before this resume; recover it"
+                    )
+                if self._bound_checkpoint_sha256(job) != (checkpoint_sha256, True):
+                    raise ExperimentIntegrityError("checkpoint changed before resume")
+                job.resume_logs = self._resume_log_names(job)
+            except Exception:
+                self._execution_slots.release()
+                job.state = RunState.PREEMPTED
+                job.reason = "LOCAL_RESUME_NO_LONGER_VALID"
+                raise
+            log_index = self._next_resume_log_index(job)
             job.state = RunState.RUNNING
             job.execution_count += 1
-            execution_count = job.execution_count
         environment = self._scrubbed_environment(job.spec, job.directory)
         try:
             try:
@@ -5203,6 +5592,7 @@ class LocalMacBackend:
                 with self._lock:
                     job.state = RunState.FAILED
                     job.reason = f"RESUME_EXCEPTION:{type(exc).__name__}"
+                    self._record_job_outcome(job)
                 if isinstance(exc, (ExperimentError, ExperimentIntegrityError, PathSecurityError)):
                     raise
                 return self._receipt(job)
@@ -5211,7 +5601,7 @@ class LocalMacBackend:
         return self._finalize_execution(
             job,
             result,
-            log_suffix=f"-resume-{execution_count}",
+            log_suffix=f"-resume-{log_index}",
         )
 
     def _capture_and_validate_manifest(self, job: _LocalJob, *, first_capture: bool) -> None:
@@ -14929,6 +15319,8 @@ __all__ = [
     "GPUCloudSubmissionPlan",
     "GPURequeueLineage",
     "JobStatus",
+    "LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES",
+    "LocalDescendantProcessError",
     "LocalMacBackend",
     "LOCAL_MAC_EXECUTION_INPUT_BINDING_SCHEMA",
     "LocalMacIsolationMode",

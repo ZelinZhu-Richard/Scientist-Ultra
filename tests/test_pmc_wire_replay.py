@@ -348,3 +348,22 @@ class PmcWireReplayEdges(unittest.TestCase):
                 registry, policy, request_payload, receipt = self.fixture(attempts=2)
                 mutate(receipt["attempts"][1 if label == "second-prepared-cap" else 0])
                 self.assert_refused(registry, policy, request_payload, receipt)
+
+    def test_overflowing_retry_after_replays_only_with_the_former_plain_backoff(self) -> None:
+        for header in ("9" * 309, "Fri, 31 Dec 9999 23:59:59 -0500"):
+            for delay, accepted in ((0.25, True), (0.30, False), (8.0, False)):
+                with self.subTest(header=header[:40], delay=delay):
+                    registry, policy, request_payload, receipt = self.fixture(attempts=2)
+                    row = receipt["attempts"][0]
+                    row["control_headers"][-1] = ["retry-after", header]
+                    row["retry_delay_seconds"] = delay
+                    if accepted:
+                        self.assertIsNone(
+                            _replay_pmc_wire_attempts(registry, policy, request_payload, receipt)
+                        )
+                    else:
+                        self.assert_refused(registry, policy, request_payload, receipt)
+        # A representable wait above the policy maximum stays refused.
+        registry, policy, request_payload, receipt = self.fixture(attempts=2)
+        receipt["attempts"][0]["control_headers"][-1] = ["retry-after", "60"]
+        self.assert_refused(registry, policy, request_payload, receipt)

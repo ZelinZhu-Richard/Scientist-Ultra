@@ -12734,7 +12734,17 @@ def _validate_baseline_registry_core(
     candidate_conditions: ComparisonConditions,
     central_superiority_claim: bool,
     verified_exclusion_baseline_ids: frozenset[str],
+    observation_from_projection: bool = False,
+    projected_baseline_value: float | None = None,
 ) -> tuple[FairnessReport, ...]:
+    """Validate executed baselines against one frozen registry.
+
+    A design frozen before execution cannot hold the baseline number.  Callers
+    that derive it from a replayed native projection say so explicitly and give
+    the projected value, which a number frozen anyway must equal.  Every other
+    caller still needs the registered observation.
+    """
+
     if not isinstance(registry, BaselineRegistry):
         raise ScientificDesignError("registry must be BaselineRegistry")
     executed = _identifiers(
@@ -12764,9 +12774,21 @@ def _validate_baseline_registry_core(
         entry = registry.baseline(baseline_id)
         if entry.status is BaselineStatus.INCOMPATIBLE:
             raise ScientificPromotionError("an INCOMPATIBLE baseline cannot be executed as comparable")
-        if entry.observed_metric is None:
+        if entry.observed_metric is None and not observation_from_projection:
             raise ScientificPromotionError(
                 f"executed baseline lacks an observed metric: {baseline_id}"
+            )
+        if (
+            observation_from_projection
+            and entry.observed_metric is not None
+            and (
+                projected_baseline_value is None
+                or not _same_number(entry.observed_metric, projected_baseline_value)
+            )
+        ):
+            raise ScientificPromotionError(
+                "frozen baseline observation differs from the projected "
+                f"baseline value: {baseline_id}"
             )
         report = compare_fairness(candidate_conditions, baseline_id, entry.conditions)
         reports.append(report)
@@ -24436,8 +24458,14 @@ def _recompute_two_sided_sign_p_value(
         return 1.0
     positives = sum(value > 0.0 for value in nonzero)
     smaller = min(positives, len(nonzero) - positives)
-    tail = sum(math.comb(len(nonzero), index) for index in range(smaller + 1))
-    return min(1.0, 2.0 * tail / (2 ** len(nonzero)))
+    term = tail = 1
+    for index in range(1, smaller + 1):
+        term = term * (len(nonzero) - index + 1) // index
+        tail += term
+    # Integer division stays exact past 1023 pairs. An exact sign p-value is
+    # never zero, so one too small for binary64 becomes the smallest positive
+    # number instead of a false zero.
+    return min(1.0, max(math.ulp(0.0), (2 * tail) / (1 << len(nonzero))))
 
 
 def _parse_checked_frozen_run_spec(value: Mapping[str, Any]) -> FrozenRunSpec:
@@ -24810,9 +24838,15 @@ def _require_checked_execution_evidence(
         if not isinstance(unit_ids_value, list):
             raise ScientificPromotionError("paired unit IDs must be a JSON array")
         try:
-            unit_ids = _identifiers(tuple(unit_ids_value), "paired unit IDs")
+            unit_ids = _identifiers(
+                tuple(unit_ids_value),
+                "paired unit IDs",
+                maximum=MAX_CHECKED_SUPERIORITY_UNITS,
+            )
         except ScientificDesignError as exc:
-            raise ScientificPromotionError("paired unit identities are malformed") from exc
+            raise ScientificPromotionError(
+                f"paired unit identities are unsupported: {exc}"
+            ) from exc
         candidate_values = _checked_number_list(
             output["candidate_values"], "raw candidate paired values"
         )
@@ -26508,6 +26542,11 @@ def _derive_projection_checked_result_evidence(
         candidate_conditions=contract.candidate_conditions,
         central_superiority_claim=False,
         verified_exclusion_baseline_ids=frozenset(verified_exclusions),
+        observation_from_projection=True,
+        projected_baseline_value=(
+            math.fsum(value for row in baseline_seed_rows for value in row)
+            / sum(len(row) for row in baseline_seed_rows)
+        ),
     )
     if any(not item.equivalent for item in fairness):
         raise ScientificPromotionError(
@@ -27740,6 +27779,8 @@ def _build_bounded_mean_optional_superiority(
         evidence.contract.baseline_registry, executed_baseline_ids=(evidence.baseline_id,),
         candidate_conditions=evidence.contract.candidate_conditions,
         central_superiority_claim=True, verified_exclusion_baseline_ids=verified_exclusions,
+        observation_from_projection=True,
+        projected_baseline_value=evidence.baseline_value,
     )
     numeric = _require_bounded_mean_optional_superiority_numeric(
         policy, evidence.bounded_mean_result, evidence.contract.statistical_plan,
@@ -27854,6 +27895,8 @@ def build_checked_superiority_promotion_v2(
                 if item.status is BaselineStatus.MUST_RUN
                 and item.baseline_id != projection_evidence.baseline_id
             ),
+            observation_from_projection=True,
+            projected_baseline_value=projection_evidence.baseline_value,
         )
         validate_statistical_evidence(
             projection_evidence.contract.statistical_plan,
@@ -28247,10 +28290,14 @@ def _derive_checked_superiority_promotion(
             tuple(aggregate["executed_baseline_ids"]), "executed_baseline_ids"
         )
         aggregate_unit_ids = _identifiers(
-            tuple(aggregate["paired_unit_ids"]), "aggregate paired unit IDs"
+            tuple(aggregate["paired_unit_ids"]),
+            "aggregate paired unit IDs",
+            maximum=MAX_CHECKED_SUPERIORITY_UNITS,
         )
     except ScientificDesignError as exc:
-        raise ScientificPromotionError("aggregate evidence identities are malformed") from exc
+        raise ScientificPromotionError(
+            f"aggregate evidence identities are unsupported: {exc}"
+        ) from exc
     if (
         executed != execution.executed_baseline_ids
         or aggregate["seed_order"] != list(execution.spec.seeds)
@@ -28372,7 +28419,7 @@ def _derive_checked_superiority_promotion(
             "checked claim supplied an unrelated proxy inference receipt"
         )
 
-    _require_checked_obligations(
+    obligations_record = _require_checked_obligations(
         registry,
         receipt_sha256=scientific_obligations_sha256,
         contract=contract,
@@ -28550,7 +28597,7 @@ def _derive_checked_superiority_promotion(
     )
     validate_statistical_evidence(contract.statistical_plan, statistical_evidence)
 
-    _require_checked_evaluator_assessment(
+    evaluator_record, evaluator_assessment = _require_checked_evaluator_assessment(
         registry,
         evaluator_assessment_sha256=evaluator_assessment_sha256,
         contract=contract,
@@ -28562,9 +28609,67 @@ def _derive_checked_superiority_promotion(
         raise ScientificPromotionError(
             "aggregate scientific eligibility label must be boolean but is never authority"
         )
-    raise ScientificPromotionError(
-        "scientific promotion is unavailable: no supported backend-produced OS/network/ledger/protocol-separation attestation exists"
+    try:
+        registry.verify(evidence_eligibility_sha256, raise_on_error=True)
+        eligibility_record = registry.get_metadata(evidence_eligibility_sha256)
+    except (ArtifactError, ValidationError) as exc:
+        raise ScientificPromotionError(
+            "checked superiority eligibility artifact is absent or corrupt"
+        ) from exc
+    records = (
+        contract_record,
+        eligibility_record,
+        aggregate_record,
+        statistics_record,
+        evaluator_record,
+        obligations_record,
+        *(
+            (registry.get_metadata(proxy_inference_verification_sha256),)
+            if proxy_inference_verification_sha256 is not None
+            else ()
+        ),
+        *exclusion_records,
     )
+    # Eligibility stays an unverified label here. Both callers compare this
+    # expected receipt and then stop at the missing backend attestation.
+    expected = CheckedSuperiorityPromotion(
+        receipt_id=receipt_id,
+        contract_artifact_sha256=contract_record.sha256,
+        contract_sha256=contract.sha256,
+        evidence_eligibility_sha256=evidence_eligibility_sha256,
+        aggregate_result_sha256=aggregate_record.sha256,
+        statistical_analysis_sha256=statistics_record.sha256,
+        evaluator_assessment_sha256=evaluator_record.sha256,
+        scientific_obligations_sha256=obligations_record.sha256,
+        proxy_inference_verification_sha256=proxy_inference_verification_sha256,
+        baseline_exclusion_receipt_sha256s=exclusion_receipt_hashes,
+        contract_record_hash=str(contract_record.record_hash),
+        eligibility_record_hash=str(eligibility_record.record_hash),
+        aggregate_record_hash=str(aggregate_record.record_hash),
+        statistical_record_hash=str(statistics_record.record_hash),
+        evaluator_record_hash=str(evaluator_record.record_hash),
+        metric_id=metric.metric_id,
+        metric_unit=metric.unit,
+        claimed_scope=claimed_scope,
+        baseline_id=baseline.baseline_id,
+        candidate_value=candidate_value,
+        baseline_value=baseline_value,
+        improvement_effect=recomputed_effect,
+        confidence_low=recomputed_confidence[0],
+        confidence_high=recomputed_confidence[1],
+        adjusted_p_value=recomputed_p,
+        sample_size=len(differences),
+        evaluator_id=evaluator_assessment.evaluator_id,
+        evaluator_version=evaluator_assessment.evaluator_version,
+        scientific_evidence_eligible=True,
+    )
+    return expected, records
+
+
+def _require_checked_promotion_backend() -> None:
+    """Block every checked promotion until a backend attestation is supported."""
+
+    raise ScientificPromotionError(_CHECKED_BACKEND_UNAVAILABLE)
 
 
 def register_checked_superiority_promotion(
@@ -28598,6 +28703,7 @@ def register_checked_superiority_promotion(
         proxy_inference_verification_sha256=proxy_inference_verification_sha256,
         baseline_exclusion_receipt_sha256s=baseline_exclusion_receipt_sha256s,
     )
+    _require_checked_promotion_backend()
     persisted = registry.put_json(
         receipt.to_dict(),
         logical_type=CHECKED_SUPERIORITY_RECEIPT_LOGICAL_TYPE,
@@ -28659,6 +28765,7 @@ def require_checked_superiority_promotion(
         raise ScientificPromotionError(
             "persisted superiority receipt has substituted or reordered source parents"
         )
+    _require_checked_promotion_backend()
     return receipt
 
 

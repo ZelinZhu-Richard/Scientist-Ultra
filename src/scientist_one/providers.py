@@ -34,6 +34,10 @@ from .provider_verification import (
     ProviderVerificationError,
     require_provider_verifier,
 )
+from .provider_wire import (
+    ProviderModelIdentityError,
+    openai_model_identity_matches,
+)
 from .roles import Role
 from .security import canonical_json_bytes, safe_json_loads, sha256_bytes
 
@@ -945,7 +949,9 @@ def parse_responses_envelope(
     _bounded_text(response_id, "provider response id", maximum_bytes=256)
     model_returned = envelope.get("model")
     _bounded_text(model_returned, "returned model", maximum_bytes=256)
-    if model_returned != expected_model:
+    if not openai_model_identity_matches(
+        requested=expected_model, returned=model_returned
+    ):
         raise ModelResponseError("provider returned a different model identity")
     if (
         isinstance(maximum_output_bytes, bool)
@@ -1715,14 +1721,27 @@ class OpenAIResponsesProvider:
             ProviderVerificationError,
             ValidationError,
             ValueError,
-        ):
+        ) as exc:
+            identity_mismatch = isinstance(exc.__cause__, ProviderModelIdentityError)
             return self._terminal_result(
                 invocation,
                 status=ModelRunStatus.INVALID_RESPONSE,
                 terminal_state="FAILED",
-                error_code="STRUCTURED_OUTPUT_INVALID",
-                failure_class="MALFORMED_STRUCTURED_OUTPUT",
-                failure_stage="STRUCTURED_OUTPUT_VALIDATION",
+                error_code=(
+                    "MODEL_IDENTITY_MISMATCH"
+                    if identity_mismatch
+                    else "STRUCTURED_OUTPUT_INVALID"
+                ),
+                failure_class=(
+                    "MODEL_IDENTITY_MISMATCH"
+                    if identity_mismatch
+                    else "MALFORMED_STRUCTURED_OUTPUT"
+                ),
+                failure_stage=(
+                    "MODEL_IDENTITY_VALIDATION"
+                    if identity_mismatch
+                    else "STRUCTURED_OUTPUT_VALIDATION"
+                ),
                 external_validation=result.external_validation,
                 network_used=result.network_used,
                 gateway_result=result,

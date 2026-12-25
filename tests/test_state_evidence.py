@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -694,6 +695,81 @@ class LedgerTests(ProjectTempCase):
         self.assertEqual(self.ledger.path.read_bytes(), original_bytes)
         self.assertEqual(self.ledger.validate(raise_on_error=True).event_count, 1)
 
+    def test_unrelated_project_root_change_does_not_fail_a_durable_append(self) -> None:
+        for ledger_path in ("runs/run-1/events.jsonl", "state/events.jsonl"):
+            root = self.sandbox / Path(ledger_path).parts[0]
+            root.mkdir()
+            unrelated = root / "notes.txt"
+            self.ledger = EventLedger(root, ledger_path)
+            self._head_state = MacroState.CALIBRATE
+            real_append = self.ledger._append_locked
+
+            def append_with_unrelated_change(guard, build_event):
+                event = real_append(guard, build_event)
+                if unrelated.exists():
+                    unrelated.unlink()
+                else:
+                    unrelated.write_text("unrelated", encoding="utf-8")
+                return event
+
+            with self.subTest(ledger_path=ledger_path), mock.patch.object(
+                self.ledger, "_append_locked", side_effect=append_with_unrelated_change
+            ):
+                self.record("event-1")
+                self.assertTrue(unrelated.exists())
+                self.record("event-2")
+                self.assertFalse(unrelated.exists())
+                self.assertEqual(self.ledger.assert_valid().event_count, 2)
+
+    def test_unrelated_sibling_run_does_not_fail_a_first_append(self) -> None:
+        real_read = self.ledger._read_ledger_fd
+        sibling = self.root / "runs" / "run-2"
+
+        def read_with_sibling(descriptor):
+            sibling.mkdir(exist_ok=True)
+            return real_read(descriptor)
+
+        with mock.patch.object(
+            self.ledger, "_read_ledger_fd", side_effect=read_with_sibling
+        ):
+            self.record("event-1")
+        self.assertTrue(sibling.is_dir())
+        self.assertEqual(self.ledger.assert_valid().event_count, 1)
+
+    def test_every_replaced_and_restored_ledger_ancestor_is_rejected(self) -> None:
+        self.record("event-1")
+        lock = self.root / ".scientist-one-event-ledger.lock"
+        for name in (self.root, self.root / "runs", self.root / "runs/run-1", lock):
+            for masked in (False, True):
+                with self.subTest(name=name.name, masked=masked):
+                    held = name.with_name(name.name + "-held")
+                    decoy = name.with_name(name.name + f"-decoy-{masked}")
+                    guard = self.ledger._open_lock()
+                    os.rename(name, held)
+                    if name == lock:
+                        name.write_bytes(b"")
+                    else:
+                        name.mkdir()
+                    os.rename(name, decoy)
+                    os.rename(held, name)
+                    if masked:
+                        # An additional harmless-looking entry must not hide it.
+                        (name.parent / f"noise-{name.name}").write_text("noise")
+                        if name.is_dir():
+                            (name / "noise").write_text("noise")
+                    with self.assertRaisesRegex(LedgerError, "namespace changed"):
+                        self.ledger._unlock(guard)
+        self.assertEqual(self.ledger.assert_valid().event_count, 1)
+
+    def test_unsettled_change_time_keeps_the_strict_namespace_check(self) -> None:
+        self.record("event-1")
+        with mock.patch.object(ledger_module, "_CHANGE_TIME_STEP_NS", 10**18):
+            with mock.patch.object(ledger_module.time, "sleep"):
+                guard = self.ledger._open_lock()
+        (self.root / "notes.txt").write_text("unrelated", encoding="utf-8")
+        with self.assertRaisesRegex(LedgerError, "namespace changed"):
+            self.ledger._unlock(guard)
+
     def test_append_only_hash_chain_and_exact_schema_validate(self) -> None:
         first = self.record("event-1")
         second = self.record("event-2")
@@ -1315,6 +1391,50 @@ class ArtifactRegistryTests(ProjectTempCase):
             self.registry._unlock_mutation(guard)
         self.assertEqual(self.registry.verify_all(raise_on_error=True).count, 0)
 
+    def test_unrelated_project_root_change_does_not_fail_a_publication(self) -> None:
+        unrelated = self.root / "notes.txt"
+        real_put = self.registry._put_bytes_locked
+
+        def put_with_unrelated_change(*args, **kwargs):
+            record = real_put(*args, **kwargs)
+            if unrelated.exists():
+                unrelated.unlink()
+            else:
+                unrelated.write_text("unrelated", encoding="utf-8")
+            return record
+
+        with mock.patch.object(
+            self.registry, "_put_bytes_locked", side_effect=put_with_unrelated_change
+        ):
+            self.store(b"one")
+            self.assertTrue(unrelated.exists())
+            self.store(b"two")
+        self.assertFalse(unrelated.exists())
+        self.assertEqual(self.registry.verify_all(raise_on_error=True).count, 2)
+
+    def test_every_replaced_and_restored_registry_ancestor_is_rejected(self) -> None:
+        self.store()
+        lock = self.root / ".scientist-one-artifact-registry.lock"
+        for name in (
+            self.root,
+            self.root / "artifacts",
+            self.root / "artifacts/registry",
+            lock,
+        ):
+            with self.subTest(name=name.name):
+                held = name.with_name(name.name + "-held")
+                guard = self.registry._open_mutation_lock()
+                os.rename(name, held)
+                if name == lock:
+                    name.write_bytes(b"")
+                else:
+                    name.mkdir()
+                os.rename(name, name.with_name(name.name + "-decoy"))
+                os.rename(held, name)
+                with self.assertRaisesRegex(ArtifactError, "namespace changed"):
+                    self.registry._unlock_mutation(guard)
+        self.assertEqual(self.registry.verify_all(raise_on_error=True).count, 1)
+
     def test_registry_publication_rejects_replacement_before_any_child_write(self) -> None:
         moved = self.root / "artifacts" / "registry-authentic"
         replacement = self.root / "artifacts" / "registry"
@@ -1633,6 +1753,415 @@ class ArtifactRegistryTests(ProjectTempCase):
                 self.registry.quarantine_incomplete()
         self.assertTrue(replaced)
         self.assertEqual(partial.read_bytes(), b"replacement inode")
+
+    def object_path(self, content: bytes, root: Path | None = None) -> Path:
+        digest = hashlib.sha256(content).hexdigest()
+        return (root or self.root) / self.registry._object_relative(digest)
+
+    def interrupt_metadata_publication(self, content: bytes) -> Path:
+        real_publish = self.registry._publish_immutable
+
+        def fail_metadata(guard, relative, data):
+            if self.registry.metadata_path in relative.parents:
+                raise ArtifactError("no space left for artifact metadata")
+            return real_publish(guard, relative, data)
+
+        with mock.patch.object(
+            self.registry, "_publish_immutable", side_effect=fail_metadata
+        ):
+            with self.assertRaises(ArtifactError):
+                self.store(content)
+        path = self.object_path(content)
+        self.assertEqual(path.read_bytes(), content)
+        return path
+
+    def test_failed_metadata_publication_is_repeated_after_recovery(self) -> None:
+        self.interrupt_metadata_publication(b"interrupted")
+        self.assertFalse(self.registry.verify_all().valid)
+        with self.assertRaises(ArtifactCollisionError):
+            self.store(b"interrupted")
+        self.assertEqual(
+            len(self.registry.quarantine_incomplete(committed_digests=())), 1
+        )
+        record = self.store(b"interrupted")
+        self.assertEqual(self.registry.get_bytes(record.sha256), b"interrupted")
+        self.assertEqual(self.registry.verify_all(raise_on_error=True).count, 1)
+
+    def test_unregistered_object_is_quarantined_with_its_evidence(self) -> None:
+        orphan = self.interrupt_metadata_publication(b"interrupted")
+        with self.assertRaises(ArtifactCollisionError):
+            self.store(b"a different artifact")
+        # A caller that names no ledger cannot have the object removed.
+        self.assertEqual(self.registry.quarantine_incomplete(), ())
+        self.assertTrue(orphan.is_file())
+        moved = self.registry.quarantine_incomplete(committed_digests=())
+        self.assertEqual(len(moved), 1)
+        self.assertFalse(orphan.exists())
+        self.assertEqual((self.root / moved[0]).read_bytes(), b"interrupted")
+        sidecar = json.loads((self.root / f"{moved[0]}.metadata.json").read_bytes())
+        self.assertEqual(sidecar["reason"], "OBJECT_WITHOUT_METADATA")
+        self.assertEqual(
+            sidecar["original_relative_path"],
+            orphan.relative_to(self.root).as_posix(),
+        )
+        self.assertEqual(self.registry.quarantine_incomplete(), ())
+        self.store(b"a different artifact")
+        self.store(b"interrupted")
+        self.assertEqual(self.registry.verify_all(raise_on_error=True).count, 2)
+
+        # The retained evidence must not hide a later loss of the same metadata.
+        digest = orphan.name
+        (self.root / self.registry._metadata_relative(digest)).unlink()
+        result = self.registry.verify_all()
+        self.assertFalse(result.valid)
+        self.assertEqual(
+            result.orphan_paths, (orphan.relative_to(self.root).as_posix(),)
+        )
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_every_killed_publication_step_is_recoverable(self) -> None:
+        def publish_until(root: Path, step: int) -> bool:
+            """Kill a real writer right before its ``step``-th file operation."""
+
+            registry = ArtifactRegistry(root)
+            child = os.fork()
+            if child == 0:  # pragma: no cover - exits without returning
+                status = 1
+                try:
+                    remaining = [step]
+
+                    def limited(operation):
+                        def call(*args, **kwargs):
+                            remaining[0] -= 1
+                            if remaining[0] == 0:
+                                os._exit(9)
+                            return operation(*args, **kwargs)
+
+                        return call
+
+                    for name in ("fsync", "link", "mkdir", "unlink", "write"):
+                        setattr(os, name, limited(getattr(os, name)))
+                    registry.put_bytes(
+                        b"killed",
+                        logical_type="result_artifact",
+                        origin="deterministic fixture",
+                        creator_role=Role.EXPERIMENT_RUNNER,
+                    )
+                    status = 0
+                finally:
+                    os._exit(status)
+            code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+            self.assertIn(code, (0, 9))
+            return code == 0
+
+        def put(registry: ArtifactRegistry, content: bytes) -> None:
+            registry.put_bytes(
+                content,
+                logical_type="result_artifact",
+                origin="deterministic fixture",
+                creator_role=Role.EXPERIMENT_RUNNER,
+            )
+
+        invalid_states = 0
+        for step in range(1, 100):
+            root = self.sandbox / f"killed-{step}"
+            root.mkdir()
+            completed = publish_until(root, step)
+            invalid_states += not ArtifactRegistry(root).verify_all().valid
+            quarantined_root = self.sandbox / f"quarantined-{step}"
+            copied: dict[int, str] = {}
+
+            def copy_preserving_links(source: str, target: str) -> None:
+                inode = os.stat(source).st_ino
+                if inode in copied:
+                    os.link(copied[inode], target)
+                else:
+                    shutil.copy2(source, target)
+                    copied[inode] = target
+
+            shutil.copytree(
+                root, quarantined_root, copy_function=copy_preserving_links
+            )
+            with self.subTest(step=step, route="identical artifact"):
+                registry = ArtifactRegistry(root)
+                registry.quarantine_incomplete(committed_digests=())
+                put(registry, b"killed")
+                self.assertEqual(registry.verify_all(raise_on_error=True).count, 1)
+            with self.subTest(step=step, route="quarantine"):
+                registry = ArtifactRegistry(quarantined_root)
+                registry.quarantine_incomplete(committed_digests=())
+                self.assertTrue(registry.verify_all().valid)
+                put(registry, b"another artifact")
+                self.assertTrue(registry.verify_all().valid)
+            if completed:
+                break
+        else:
+            self.fail("publication never completed")
+        self.assertGreater(invalid_states, 5)
+
+    def test_interrupted_publication_recovery_still_refuses_corruption(self) -> None:
+        kept = self.store(b"registered")
+
+        def entries(root: Path) -> dict[Path, tuple[int, int, bytes]]:
+            return {
+                path.relative_to(root): (
+                    path.lstat().st_ino,
+                    path.lstat().st_nlink,
+                    path.read_bytes(),
+                )
+                for path in (root / "artifacts/registry").rglob("*")
+                if not path.is_dir()
+            }
+
+        def mismatched(root: Path) -> None:
+            path = self.object_path(b"expected", root)
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"tampered")
+
+        def mismatched_half_link(root: Path) -> None:
+            mismatched(root)
+            path = self.object_path(b"expected", root)
+            os.link(path, path.with_name(f".{path.name}.{'a' * 32}.partial"))
+
+        def foreign_hard_link(root: Path) -> None:
+            path = self.object_path(b"expected", root)
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"expected")
+            os.link(path, root / "alias")
+
+        def misnamed_hard_link(root: Path) -> None:
+            path = self.object_path(b"expected", root)
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"expected")
+            os.link(path, path.with_name("alias.partial"))
+
+        def symbolic_link(root: Path) -> None:
+            (root / "outside").write_bytes(b"expected")
+            path = self.object_path(b"expected", root)
+            path.parent.mkdir(exist_ok=True)
+            path.symlink_to(root / "outside")
+
+        def metadata_without_object(root: Path) -> None:
+            self.object_path(b"registered", root).unlink()
+
+        def misplaced_object(root: Path) -> None:
+            path = self.object_path(b"expected", root)
+            path.parent.parent.joinpath(path.name).write_bytes(b"expected")
+
+        for corrupt in (
+            mismatched,
+            mismatched_half_link,
+            foreign_hard_link,
+            misnamed_hard_link,
+            symbolic_link,
+            metadata_without_object,
+            misplaced_object,
+        ):
+            with self.subTest(corrupt=corrupt.__name__):
+                root = self.sandbox / corrupt.__name__
+                shutil.copytree(self.root, root)
+                corrupt(root)
+                before = entries(root)
+                registry = ArtifactRegistry(root)
+                with self.assertRaises(ArtifactError):
+                    registry.put_bytes(
+                        b"expected",
+                        logical_type="result_artifact",
+                        origin="deterministic fixture",
+                        creator_role=Role.EXPERIMENT_RUNNER,
+                    )
+                try:
+                    self.assertEqual(
+                        registry.quarantine_incomplete(committed_digests=()), ()
+                    )
+                except ArtifactError:
+                    pass
+                self.assertFalse(registry.verify_all().valid)
+                after = entries(root)
+                self.assertEqual({key: after.get(key) for key in before}, before)
+        self.assertTrue(self.registry.verify(kept.sha256))
+
+    def test_lost_metadata_of_a_referenced_object_is_not_quarantined(self) -> None:
+        parent = self.store(b"parent")
+        self.registry.put_bytes(
+            b"child",
+            logical_type="child_artifact",
+            origin="deterministic fixture",
+            creator_role=Role.EXPERIMENT_RUNNER,
+            parent_artifacts=(parent.sha256,),
+        )
+        (self.root / parent.metadata_path).unlink()
+        self.assertEqual(
+            self.registry.quarantine_incomplete(committed_digests=()), ()
+        )
+        self.assertTrue((self.root / parent.path).is_file())
+        self.assertFalse(self.registry.verify_all().valid)
+
+    def bind(self, run_id: str, *digests: str) -> None:
+        EventLedger(self.root, f"runs/{run_id}/events.jsonl").record(
+            run_id=run_id,
+            actor_role=Role.ORCHESTRATOR,
+            state_before=MacroState.CALIBRATE,
+            requested_state_after=MacroState.CHARTER,
+            artifact_hashes=digests,
+            code_version="test-code",
+            configuration_hash=CONFIG_HASH,
+            reason="typed transition",
+        )
+
+    def recover(self, run_id: str = "run-1"):
+        return RecoveryManager(self.root).recover(
+            ledger_path=f"runs/{run_id}/events.jsonl",
+            artifact_registry=self.registry,
+        )
+
+    def test_put_never_recreates_lost_metadata_of_committed_evidence(self) -> None:
+        self.registry = ArtifactRegistry(self.root, "runs/run-1/registry")
+        record = self.registry.put_bytes(
+            b"evidence",
+            logical_type="result_artifact",
+            origin="deterministic fixture",
+            creator_role=Role.EXPERIMENT_RUNNER,
+            validation_result="FAIL",
+            frozen=False,
+        )
+        self.bind("run-1", record.sha256)
+        (self.root / record.metadata_path).unlink()
+        self.assertEqual(self.recover().action, ResumeAction.STOP_SECURITY)
+        for logical_type, result in (
+            ("result_artifact", "FAIL"),
+            ("other_artifact", "PASS"),
+        ):
+            with self.assertRaises(ArtifactCollisionError):
+                self.registry.put_bytes(
+                    b"evidence",
+                    logical_type=logical_type,
+                    origin="elsewhere",
+                    creator_role=Role.PAPER_WRITER,
+                    validation_result=result,
+                )
+        self.assertFalse((self.root / record.metadata_path).exists())
+        self.assertEqual(self.recover().action, ResumeAction.STOP_SECURITY)
+
+    def test_recovering_one_run_never_removes_evidence_of_another(self) -> None:
+        first = self.store(b"first")
+        second = self.store(b"second")
+        self.bind("run-1", first.sha256)
+        self.bind("run-2", second.sha256)
+        (self.root / second.metadata_path).unlink()
+        for run_id in ("run-2", "run-1", "run-2"):
+            report = self.recover(run_id)
+            self.assertEqual(report.action, ResumeAction.STOP_SECURITY)
+            self.assertEqual(report.quarantined, ())
+        self.assertTrue((self.root / second.path).is_file())
+
+    def test_ledger_bound_object_that_was_set_aside_stops_recovery(self) -> None:
+        self.registry = ArtifactRegistry(self.root, "runs/run-1/registry")
+        record = self.store(b"evidence")
+        self.bind("run-1", record.sha256)
+        (self.root / record.metadata_path).unlink()
+        # A direct caller that wrongly claims that no ledger names the object.
+        self.assertEqual(
+            len(self.registry.quarantine_incomplete(committed_digests=())), 1
+        )
+        self.assertTrue(self.registry.verify_all().valid)
+        report = self.recover()
+        self.assertEqual(report.action, ResumeAction.STOP_SECURITY)
+        self.assertIn(record.sha256, report.reasons[0])
+
+    def test_partly_failed_recovery_reports_what_it_moved(self) -> None:
+        self.registry = ArtifactRegistry(self.root, "runs/run-1/registry")
+        self.bind("run-1", self.store(b"committed").sha256)
+        for content in (b"one", b"two"):
+            digest = hashlib.sha256(content).hexdigest()
+            path = self.root / self.registry._object_relative(digest)
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(content)
+        real_remove = self.registry._remove_quarantined_object_locked
+        calls = []
+
+        def fail_second(guard, relative):
+            calls.append(relative)
+            if len(calls) == 2:
+                raise ArtifactError("read-only directory")
+            return real_remove(guard, relative)
+
+        with mock.patch.object(
+            self.registry, "_remove_quarantined_object_locked", fail_second
+        ):
+            report = self.recover()
+        self.assertEqual(report.action, ResumeAction.STOP_SECURITY)
+        self.assertEqual(
+            [item.original_relative_path for item in report.quarantined],
+            [item.as_posix() for item in calls],
+        )
+        self.assertFalse((self.root / calls[0]).exists())
+        self.assertTrue(self.recover().resumable)
+
+    def test_recovery_removes_empty_prefixes_left_by_an_earlier_stop(self) -> None:
+        self.registry = ArtifactRegistry(self.root, "runs/run-1/registry")
+        self.bind("run-1", self.store(b"committed").sha256)
+        empty = [
+            self.root / base / "00"
+            for base in (self.registry.objects_path, self.registry.metadata_path)
+        ]
+        for path in empty:
+            path.mkdir()
+        report = self.recover()
+        self.assertTrue(report.resumable, report.reasons)
+        self.assertEqual(report.quarantined, ())
+        self.assertFalse(any(path.exists() for path in empty))
+
+    def test_recovery_resumes_after_an_interrupted_artifact_publication(self) -> None:
+        self.registry = ArtifactRegistry(self.root, "runs/run-1/registry")
+        committed = self.store(b"committed")
+        ledger = EventLedger(self.root, "runs/run-1/events.jsonl")
+        ledger.record(
+            run_id="run-1",
+            actor_role=Role.ORCHESTRATOR,
+            state_before=MacroState.CALIBRATE,
+            requested_state_after=MacroState.CHARTER,
+            artifact_hashes=(committed.sha256,),
+            code_version="test-code",
+            configuration_hash=CONFIG_HASH,
+            reason="typed transition",
+        )
+
+        def recover():
+            return RecoveryManager(self.root).recover(
+                ledger_path="runs/run-1/events.jsonl",
+                artifact_registry=self.registry,
+            )
+
+        orphan = self.interrupt_metadata_publication(b"interrupted")
+        report = recover()
+        self.assertTrue(report.resumable, report.reasons)
+        self.assertEqual(
+            [(item.original_relative_path, item.reason) for item in report.quarantined],
+            [
+                (
+                    orphan.relative_to(self.root).as_posix(),
+                    "OBJECT_WITHOUT_METADATA",
+                )
+            ],
+        )
+        self.assertTrue((self.root / report.quarantined[0].metadata_relative_path).is_file())
+        # An exact file census of the run must not see leftover directories.
+        self.assertFalse(orphan.parent.exists())
+        self.assertFalse(
+            (self.root / self.registry._metadata_relative(orphan.name)).parent.exists()
+        )
+        self.assertTrue(self.registry.verify_all().valid)
+        self.assertEqual(recover().quarantined, ())
+
+        # The ledger already names this artifact, so its absent metadata is a
+        # loss of committed evidence and not an unfinished publication.
+        (self.root / committed.metadata_path).unlink()
+        report = recover()
+        self.assertEqual(report.action, ResumeAction.STOP_SECURITY)
+        self.assertEqual(report.reasons, ("REGISTRY_INVALID",))
+        self.assertEqual(report.quarantined, ())
+        self.assertEqual((self.root / committed.path).read_bytes(), b"committed")
 
     def test_manifest_rejects_ambiguous_duplicate_logical_type(self) -> None:
         self.store(b"version-one")
