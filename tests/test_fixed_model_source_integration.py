@@ -526,6 +526,41 @@ class FixedModelSourceIntegrationTests(unittest.TestCase):
             },
         )
 
+    def test_each_projection_replay_compares_the_frozen_number_with_its_own_rows(self):
+        module = ast.parse(inspect.getsource(scientific_design))
+        projected = {}
+        for function in module.body:
+            if not isinstance(function, ast.FunctionDef):
+                continue
+            for node in ast.walk(function):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "_validate_baseline_registry_core"
+                ):
+                    for keyword in node.keywords:
+                        if keyword.arg == "projected_baseline_value":
+                            projected[function.name] = keyword.value
+        derived = projected.pop("_derive_projection_checked_result_evidence")
+        self.assertEqual(
+            {name: ast.unparse(value) for name, value in projected.items()},
+            {
+                "_build_bounded_mean_optional_superiority": "evidence.baseline_value",
+                "build_checked_superiority_promotion_v2": (
+                    "projection_evidence.baseline_value"
+                ),
+            },
+        )
+        # The replayed seed rows give the same mean the evidence later reports.
+        value = eval(  # noqa: S307 - expression from this repository's source
+            compile(ast.Expression(derived), "<projected>", "eval"),
+            {
+                "math": scientific_design.math,
+                "baseline_seed_rows": [(0.0, 1.0, 1.0), (0.0, 0.0, 1.0)],
+            },
+        )
+        self.assertEqual(value, 0.5)
+
     def test_fixed_model_reference_helper_replays_binding_and_requires_complete_join(self):
         source = _normalized(_require_projection_fixed_model_reference_work)
         required = (

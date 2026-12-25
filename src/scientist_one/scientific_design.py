@@ -12735,12 +12735,14 @@ def _validate_baseline_registry_core(
     central_superiority_claim: bool,
     verified_exclusion_baseline_ids: frozenset[str],
     observation_from_projection: bool = False,
+    projected_baseline_value: float | None = None,
 ) -> tuple[FairnessReport, ...]:
     """Validate executed baselines against one frozen registry.
 
     A design frozen before execution cannot hold the baseline number.  Callers
-    that derive it from a replayed native projection say so explicitly; every
-    other caller still needs the registered observation.
+    that derive it from a replayed native projection say so explicitly and give
+    the projected value, which a number frozen anyway must equal.  Every other
+    caller still needs the registered observation.
     """
 
     if not isinstance(registry, BaselineRegistry):
@@ -12775,6 +12777,18 @@ def _validate_baseline_registry_core(
         if entry.observed_metric is None and not observation_from_projection:
             raise ScientificPromotionError(
                 f"executed baseline lacks an observed metric: {baseline_id}"
+            )
+        if (
+            observation_from_projection
+            and entry.observed_metric is not None
+            and (
+                projected_baseline_value is None
+                or not _same_number(entry.observed_metric, projected_baseline_value)
+            )
+        ):
+            raise ScientificPromotionError(
+                "frozen baseline observation differs from the projected "
+                f"baseline value: {baseline_id}"
             )
         report = compare_fairness(candidate_conditions, baseline_id, entry.conditions)
         reports.append(report)
@@ -26529,6 +26543,10 @@ def _derive_projection_checked_result_evidence(
         central_superiority_claim=False,
         verified_exclusion_baseline_ids=frozenset(verified_exclusions),
         observation_from_projection=True,
+        projected_baseline_value=(
+            math.fsum(value for row in baseline_seed_rows for value in row)
+            / sum(len(row) for row in baseline_seed_rows)
+        ),
     )
     if any(not item.equivalent for item in fairness):
         raise ScientificPromotionError(
@@ -27762,6 +27780,7 @@ def _build_bounded_mean_optional_superiority(
         candidate_conditions=evidence.contract.candidate_conditions,
         central_superiority_claim=True, verified_exclusion_baseline_ids=verified_exclusions,
         observation_from_projection=True,
+        projected_baseline_value=evidence.baseline_value,
     )
     numeric = _require_bounded_mean_optional_superiority_numeric(
         policy, evidence.bounded_mean_result, evidence.contract.statistical_plan,
@@ -27877,6 +27896,7 @@ def build_checked_superiority_promotion_v2(
                 and item.baseline_id != projection_evidence.baseline_id
             ),
             observation_from_projection=True,
+            projected_baseline_value=projection_evidence.baseline_value,
         )
         validate_statistical_evidence(
             projection_evidence.contract.statistical_plan,

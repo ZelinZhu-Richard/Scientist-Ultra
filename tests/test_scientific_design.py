@@ -1464,6 +1464,37 @@ class EvaluationContractTests(unittest.TestCase):
                 **arguments,
             )
 
+    def test_number_frozen_in_advance_must_equal_the_projected_baseline(
+        self,
+    ) -> None:
+        def validate(observed: float | None, **projected: float):
+            return scientific_design._validate_baseline_registry_core(
+                BaselineRegistry((make_baseline(observed_metric=observed),)),
+                executed_baseline_ids=("baseline-strong",),
+                candidate_conditions=make_conditions(),
+                central_superiority_claim=True,
+                verified_exclusion_baseline_ids=frozenset(),
+                observation_from_projection=True,
+                **projected,
+            )
+
+        for observed in (None, 0.70, 0.70 + 1e-13):
+            with self.subTest(observed=observed):
+                reports = validate(observed, projected_baseline_value=0.70)
+                self.assertEqual([item.equivalent for item in reports], [True])
+        for observed, projected in (
+            (0.01, {"projected_baseline_value": 0.70}),
+            (0.70 + 1e-11, {"projected_baseline_value": 0.70}),
+            (0.0, {"projected_baseline_value": 0.70}),
+            (0.70, {"projected_baseline_value": float("nan")}),
+            (0.70, {}),
+        ):
+            with self.subTest(observed=observed, projected=projected):
+                with self.assertRaisesRegex(
+                    ScientificPromotionError, "differs from the projected"
+                ):
+                    validate(observed, **projected)
+
     def test_must_run_exclusion_booleans_never_authorize_omission(self) -> None:
         weak = BaselineExclusion(
             reason="The baseline was inconvenient to execute.",
