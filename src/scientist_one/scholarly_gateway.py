@@ -64,6 +64,7 @@ from .external import (
     GatewayResult,
     TransportFailure,
     UNVERIFIED_TRANSPORT_AUTHORITY,
+    requested_retry_after,
 )
 from .literature import (
     CitationPageRequest,
@@ -2405,7 +2406,13 @@ def _logical_response_type(request: object) -> str:
     return "scholarly_response"
 
 
-def _http_failure(status_code: int) -> _ParsedNativeResponse:
+def _http_failure(
+    status_code: int,
+    *,
+    policy: EgressPolicy,
+    attempts: Sequence[Mapping[str, object]],
+    retry_after: str | None,
+) -> _ParsedNativeResponse:
     if status_code in {401, 403}:
         status = RetrievalStatus.UNAVAILABLE
         code = ScholarlyGatewayFailureCode.AUTHENTICATION_REQUIRED
@@ -2422,6 +2429,20 @@ def _http_failure(status_code: int) -> _ParsedNativeResponse:
         status = RetrievalStatus.UNAVAILABLE
         code = ScholarlyGatewayFailureCode.HTTP_UNAVAILABLE
         reason = f"scholarly endpoint returned HTTP status {status_code}"
+    # The gateway leaves retry attempts unused only when the server's own wait
+    # exceeds what the policy or deadline allows.
+    requested = requested_retry_after(retry_after)
+    if (
+        requested is not None
+        and status_code in policy.retry_statuses
+        and len(attempts) < policy.maximum_attempts
+    ):
+        wait = (
+            f"until {requested.isoformat().replace('+00:00', 'Z')}"
+            if isinstance(requested, datetime)
+            else f"of {requested:.15g} seconds"
+        )
+        reason += f"; retries stopped because the server requested a wait {wait}"
     return _ParsedNativeResponse(
         payload=None,
         status=status,
@@ -2982,7 +3003,12 @@ class SourceOwnedScholarlyGateway:
             return self._capture_transport_failure(request, binding, wire, exc)
         parsed: _ParsedNativeResponse
         if result.retrieval_status != "CAPTURED":
-            parsed = _http_failure(result.status_code)
+            parsed = _http_failure(
+                result.status_code,
+                policy=binding.gateway.policy,
+                attempts=result.attempts,
+                retry_after=result.retry_after,
+            )
         else:
             try:
                 if source is ScholarlySource.OPENALEX:
@@ -3505,7 +3531,10 @@ def require_captured_pmc_wire_response(
                                             *((decoding_hash,) if decoding_hash else ()), authority.authority_artifact.sha256)):
         raise ScholarlyGatewayError("PMC signed native custody differs")
     if not 200 <= receipt["status_code"] <= 299:
-        parsed = _http_failure(receipt["status_code"])
+        parsed = _http_failure(
+            receipt["status_code"], policy=policy, attempts=receipt["attempts"],
+            retry_after=receipt["headers"].get("retry-after"),
+        )
     else:
         decoding_record, decoded_xml, decoding_value = require_pmc_content_decoding(
             registry, descriptor_sha256=decoding_hash, receipt=receipt, policy=policy,
@@ -3613,10 +3642,14 @@ def _replay_captured_openalex_search_outcome(
     raw_bytes: bytes,
     request: ScholarlySearchRequest,
     policy: EgressPolicy,
-    status_code: int,
+    receipt: Mapping[str, Any],
 ) -> _ParsedNativeResponse:
+    status_code = receipt["status_code"]
     if not 200 <= status_code <= 299:
-        return _http_failure(status_code)
+        return _http_failure(
+            status_code, policy=policy, attempts=receipt["attempts"],
+            retry_after=receipt["headers"].get("retry-after"),
+        )
     try:
         payload = safe_json_loads(
             raw_bytes,
@@ -4003,7 +4036,7 @@ def _require_scholarly_native_capture(
         if profile in {_NativeCaptureReplayProfile.CAPTURED_OPENALEX_SEARCH,
                        _NativeCaptureReplayProfile.CAPTURED_OPENALEX_CURSOR_SEARCH}:
             parsed = _replay_captured_openalex_search_outcome(
-                raw_bytes, request, policy, status_code,
+                raw_bytes, request, policy, receipt,
             )
         elif content_profile:
             decoding_record, decoded_xml, decoding_value = require_pmc_content_decoding(

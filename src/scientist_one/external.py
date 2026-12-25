@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import hmac
 import http.client
@@ -353,6 +354,27 @@ def _header_value(headers: Sequence[tuple[str, str]], name: str) -> str | None:
     if len(matches) > 1:
         raise EgressDeniedError("duplicate response control header is ambiguous")
     return matches[0] if matches else None
+
+
+def requested_retry_after(value: str | None) -> float | datetime | None:
+    """Parse one Retry-After value as delta seconds or a UTC HTTP-date.
+
+    A missing, negative, non-finite, or malformed value requests no wait.
+    """
+
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            moment = parsedate_to_datetime(value)
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            return moment.astimezone(timezone.utc)
+        except (IndexError, OverflowError, TypeError, ValueError):
+            return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 def _recorded_response_headers(
@@ -3222,6 +3244,7 @@ class GatewayResult:
     body: bytes = field(default=b"", repr=False)
     content_decoding_artifact: ArtifactRecord | None = None
     decoded_body: bytes | None = field(default=None, repr=False)
+    retry_after: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -4023,20 +4046,31 @@ class EgressGateway:
         response: TransportResponse | None,
         attempt: int,
         policy: EgressPolicy,
-    ) -> float:
+        *,
+        wall_unix_seconds: float | None = None,
+    ) -> float | None:
+        """Return the wait before a retry, or ``None`` when it may not happen.
+
+        A server wait is never shortened: one longer than the policy maximum
+        ends the retries.  An HTTP-date needs a wall clock, so without one (as
+        in signed replay, which cannot recompute that wait) it also ends them.
+        """
+
         exponential = _retry_backoff_floor(policy, attempt)
         if response is None:
             return exponential
-        retry_after = _header_value(response.headers, "retry-after")
-        if retry_after is None:
+        requested = requested_retry_after(
+            _header_value(response.headers, "retry-after")
+        )
+        if requested is None:
             return exponential
-        try:
-            value = float(retry_after)
-        except ValueError:
-            return exponential
-        if not math.isfinite(value) or value < 0:
-            return exponential
-        return min(policy.backoff_maximum_seconds, max(exponential, value))
+        if isinstance(requested, datetime):
+            if wall_unix_seconds is None:
+                return None
+            requested = requested.timestamp() - wall_unix_seconds
+        if requested > policy.backoff_maximum_seconds:
+            return None
+        return max(exponential, requested)
 
     @_admit_gateway_execute
     def execute(
@@ -4856,7 +4890,19 @@ class EgressGateway:
                 response.status_code in policy.retry_statuses
                 and attempt < policy.maximum_attempts
             ):
-                retry_delay = self._retry_delay(response, attempt, policy)
+                retry_delay = self._retry_delay(
+                    response,
+                    attempt,
+                    policy,
+                    wall_unix_seconds=None if wire_selected else time.time(),
+                )
+                if retry_delay is None or (
+                    retry_delay > _retry_backoff_floor(policy, attempt)
+                    and attempt_completed + retry_delay >= deadline_monotonic
+                ):
+                    # The server asked for a longer wait than policy or the
+                    # deadline allows. Report this response; never retry early.
+                    break
                 attempts[-1]["retry_delay_seconds"] = retry_delay
                 wait_for_retry(
                     delay=retry_delay,
@@ -5141,6 +5187,7 @@ class EgressGateway:
             body=response.body,
             content_decoding_artifact=decoding_artifact,
             decoded_body=decoded_body,
+            retry_after=recorded_headers.get("retry-after"),
         )
 
     def parse_json(self, result: GatewayResult) -> Any:
@@ -5536,7 +5583,9 @@ def _replay_pmc_wire_attempts(registry, policy, request_payload, receipt):
             refuse()
         EgressGateway._response_controls(None, response, policy)
         if ordinal < len(attempts):
-            if response.status_code not in policy.retry_statuses or attempt["retry_delay_seconds"] != EgressGateway._retry_delay(None, response, ordinal, policy):
+            expected_delay = EgressGateway._retry_delay(None, response, ordinal, policy)
+            if (response.status_code not in policy.retry_statuses or expected_delay is None
+                    or attempt["retry_delay_seconds"] != expected_delay):
                 refuse()
         cumulative += len(raw)
         if type(attempt["cumulative_bytes"]) is not int or attempt["cumulative_bytes"] != cumulative:
@@ -7064,5 +7113,6 @@ __all__ = [
     "TransportFailure",
     "TransportResponse",
     "UNVERIFIED_TRANSPORT_AUTHORITY",
+    "requested_retry_after",
     "require_audited_live_transport_execution",
 ]
