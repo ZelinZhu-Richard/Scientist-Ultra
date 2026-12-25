@@ -5391,6 +5391,31 @@ class LocalMacBackend:
         *,
         log_suffix: str,
     ) -> SubmissionReceipt:
+        """Judge one finished worker; an error while judging is a failure too.
+
+        The worker can write in its job directory, so it can make the log
+        publication fail.  Without a record, a checkpoint that it left there
+        would let a new backend resume the job as if it had been preempted.
+        """
+
+        try:
+            return self._judge_execution(job, result, log_suffix=log_suffix)
+        except Exception as exc:
+            with self._lock:
+                if job.reason != "JOB_OUTCOME_RECORD_FAILED":
+                    if job.state is not RunState.CANCELLED:
+                        job.state = RunState.FAILED
+                        job.reason = f"FINALIZATION_EXCEPTION:{type(exc).__name__}"
+                    self._record_job_outcome(job)
+            raise
+
+    def _judge_execution(
+        self,
+        job: _LocalJob,
+        result: ExecutionResult,
+        *,
+        log_suffix: str,
+    ) -> SubmissionReceipt:
         spec = job.spec
         job_id = job.job_id
         stdout_name = f"stdout{log_suffix}.log"

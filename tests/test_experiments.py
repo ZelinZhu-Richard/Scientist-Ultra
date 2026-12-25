@@ -936,6 +936,26 @@ class LocalMacControlTests(unittest.TestCase):
                 )
                 self.assertEqual(recovered.state, RunState.FAILED)
 
+    def test_failed_log_publication_is_a_recorded_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def runner(run_spec, job_directory, environment):
+                write_manifest(run_spec, job_directory)
+                self._write_bound_checkpoint(run_spec, job_directory, environment)
+                (job_directory / "stdout.log").write_bytes(b"planted")
+                return ExecutionResult(75, stdout=b"real")
+
+            backend = self._diagnostic_backend(root, runner)
+            run_spec = spec("run-planted-log")
+            with self.assertRaises((PathSecurityError, OSError)):
+                backend.submit(run_spec, idempotency_key="planted-log")
+            fresh = self._never_running_backend(root)
+            recovered = fresh.recover(run_spec, idempotency_key="planted-log-again")
+            self.assertEqual(recovered.state, RunState.FAILED)
+            with self.assertRaises(ExperimentError):
+                fresh.resume(recovered.job_id)
+
     def test_outputs_without_a_recorded_exit_are_refused(self) -> None:
         # BaseException stands in for a parent killed after the worker wrote
         # its outputs but before the parent could judge how the worker ended.

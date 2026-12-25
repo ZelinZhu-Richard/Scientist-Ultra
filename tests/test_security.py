@@ -407,7 +407,8 @@ class InputSecurityTests(ProjectTempCase):
             -0.1234567890123456,
             1.234567890123456e-05,
             1.234567890123456e300,
-            1234567890123456789,
+            1.2345678901234567e-05,
+            0.00012345678901234567,
         ):
             for key in ("token", "secret", "valid_token"):
                 for text in (
@@ -439,6 +440,13 @@ class InputSecurityTests(ProjectTempCase):
             text = '{"token": ' + value + ', "n": 1}'
             with self.subTest(text=text):
                 self.assertIn("quoted_secret_assignment", detect_secret_patterns(text))
+        for key in ("token", "password", "api_key", "client_secret"):
+            for value in ("1234567890123456", "1234567890123456789"):
+                text = json.dumps({key: int(value), "n": 1})
+                with self.subTest(text=text):
+                    self.assertIn(
+                        "quoted_secret_assignment", detect_secret_patterns(text)
+                    )
 
     def test_secret_scanner_is_linear_on_one_long_hostile_line(self) -> None:
         # Unbounded backtracking on 2 MiB would take hours, not seconds.
