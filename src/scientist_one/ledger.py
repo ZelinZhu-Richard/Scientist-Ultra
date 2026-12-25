@@ -8,7 +8,8 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Any, Callable, Iterable, Mapping
+import time
+from typing import Any, Callable, Iterable, Mapping, Sequence
 import uuid
 
 try:  # Scientist-One's primary platform is macOS/POSIX.
@@ -320,12 +321,94 @@ class LedgerValidationResult:
         return self.valid
 
 
+# Some filesystems stamp change times from a clock that advances once per kernel
+# tick (at most 10 ms), or store whole seconds only.  A second change inside one
+# such step is invisible, so a stamp proves nothing until the step has passed.
+_CHANGE_TIME_STEP_NS = 20_000_000
+_WHOLE_SECOND_CHANGE_TIME_STEP_NS = 2_000_000_000
+
+
+@dataclass(frozen=True)
+class NamespaceAdmission:
+    """Change times of a held directory chain when an operation was admitted."""
+
+    change_times: tuple[int, ...]
+    settled: tuple[bool, ...]
+
+
+def _namespace_change_times(
+    root_lock_fd: int, root_fd: int, namespace_fds: Sequence[int]
+) -> tuple[int, ...]:
+    return (
+        os.fstat(root_lock_fd).st_ctime_ns,
+        os.stat("..", dir_fd=root_fd, follow_symlinks=False).st_ctime_ns,
+        os.fstat(root_fd).st_ctime_ns,
+        *(os.fstat(descriptor).st_ctime_ns for descriptor in namespace_fds),
+    )
+
+
+def admit_namespace(
+    root_lock_fd: int, root_fd: int, namespace_fds: Sequence[int]
+) -> NamespaceAdmission:
+    """Record the held chain, first letting a just-made change settle."""
+
+    held = (root_lock_fd, root_fd, namespace_fds)
+    observed = _namespace_change_times(*held)
+    age = time.time_ns() - max(observed[0], *observed[2:])
+    if 0 <= age <= _CHANGE_TIME_STEP_NS:
+        time.sleep((_CHANGE_TIME_STEP_NS - age + 1_000_000) / 1_000_000_000)
+    now = time.time_ns()
+    change_times = _namespace_change_times(*held)
+    return NamespaceAdmission(
+        change_times=change_times,
+        settled=tuple(
+            now - value
+            > (
+                _CHANGE_TIME_STEP_NS
+                if value % 1_000_000_000
+                else _WHOLE_SECOND_CHANGE_TIME_STEP_NS
+            )
+            for value in change_times
+        ),
+    )
+
+
+def namespace_may_have_been_replaced(
+    admission: NamespaceAdmission,
+    root_lock_fd: int,
+    root_fd: int,
+    namespace_fds: Sequence[int],
+) -> bool:
+    """Tell a moved-and-restored path component from an unrelated change.
+
+    Renaming a directory entry stamps both the directory that holds the name and
+    the renamed inode.  A changed parent whose held child kept its admitted
+    change time therefore only gained or lost some other entry.  If the child
+    changed too, or its admitted stamp had not settled, the two cases cannot be
+    separated and the change is treated as a replacement.
+    """
+
+    if not namespace_fds:
+        return False
+    current = _namespace_change_times(root_lock_fd, root_fd, namespace_fds)
+    changed = [
+        now != admitted
+        for now, admitted in zip(current, admission.change_times, strict=True)
+    ]
+    # Entries: root lock file, parent of the root, root, then each component.
+    pairs = [(2, 0)] + [(index - 1, index) for index in range(2, len(current))]
+    return any(
+        changed[parent] and (changed[child] or not admission.settled[child])
+        for parent, child in pairs
+    )
+
+
 @dataclass(frozen=True)
 class _LedgerLock:
     root_fd: int
     namespace_fds: tuple[int, ...]
     parent_versions: tuple[tuple[int, int], ...]
-    parent_change_times: tuple[int, ...]
+    admission: list[NamespaceAdmission]
     root_lock_fd: int
     root_lock_identity: tuple[int, int]
     ledger_lock_fd: int
@@ -439,12 +522,9 @@ class EventLedger:
                 raise LedgerError("ledger namespace lock identity changed")
 
             parent_versions: list[tuple[int, int]] = []
-            parent_change_times: list[int] = []
             parent_fd = root_fd
             for component in self.relative_path.parent.parts:
-                parent_metadata = os.fstat(parent_fd)
-                parent_versions.append(self._directory_version(parent_metadata))
-                parent_change_times.append(parent_metadata.st_ctime_ns)
+                parent_versions.append(self._directory_version(os.fstat(parent_fd)))
                 child_fd = os.open(component, directory_flags, dir_fd=parent_fd)
                 child_metadata = os.fstat(child_fd)
                 named_child = os.stat(
@@ -489,7 +569,7 @@ class EventLedger:
                 root_fd=root_fd,
                 namespace_fds=tuple(namespace_fds),
                 parent_versions=tuple(parent_versions),
-                parent_change_times=tuple(parent_change_times),
+                admission=[admit_namespace(root_lock_fd, root_fd, namespace_fds)],
                 root_lock_fd=root_lock_fd,
                 root_lock_identity=root_lock_identity,
                 ledger_lock_fd=ledger_lock_fd,
@@ -589,12 +669,22 @@ class EventLedger:
             raise LedgerError("ledger lock identity changed")
 
     def _verify_no_parent_namespace_aba(self, guard: _LedgerLock) -> None:
-        parent_fds = (guard.root_fd,) + guard.namespace_fds[:-1]
-        for parent_fd, admitted_ctime in zip(
-            parent_fds, guard.parent_change_times
+        if namespace_may_have_been_replaced(
+            guard.admission[0],
+            guard.root_lock_fd,
+            guard.root_fd,
+            guard.namespace_fds,
         ):
-            if os.fstat(parent_fd).st_ctime_ns != admitted_ctime:
-                raise LedgerError("ledger parent namespace changed during operation")
+            raise LedgerError("ledger parent namespace changed during operation")
+
+    def _readmit_namespace(self, guard: _LedgerLock) -> None:
+        """Admit this module's own directory change after proving every name."""
+
+        self._verify_lock_namespace(guard)
+        guard.admission[0] = admit_namespace(
+            guard.root_lock_fd, guard.root_fd, guard.namespace_fds
+        )
+        self._verify_lock_namespace(guard)
 
     def _unlock(self, guard: _LedgerLock) -> None:
         error: BaseException | None = None
@@ -897,9 +987,15 @@ class EventLedger:
     ) -> LedgerEvent:
         descriptor: int | None = None
         try:
-            descriptor = self._open_ledger_fd(guard, writable=True, create=True)
-            if descriptor is None:  # pragma: no cover - create=True is exhaustive
-                raise LedgerError("ledger cannot be created")
+            descriptor = self._open_ledger_fd(guard, writable=True, create=False)
+            if descriptor is None:
+                descriptor = self._open_ledger_fd(guard, writable=True, create=True)
+                if descriptor is None:  # pragma: no cover - create=True is exhaustive
+                    raise LedgerError("ledger cannot be created")
+                # Creating the ledger stamps its directory.  Nothing is written
+                # yet, so an ambiguous namespace change still refuses here.
+                self._verify_no_parent_namespace_aba(guard)
+                self._readmit_namespace(guard)
             validated_prefix = self._read_ledger_fd(descriptor)
             result = self._validate_bytes(validated_prefix)
             if not result.valid:
@@ -1104,23 +1200,10 @@ class EventLedger:
             quarantine_root = secure_directory(
                 self.policy.root, quarantine_directory, create=True
             )
-            self._verify_lock_namespace(lock)
             # Creating an unrelated quarantine path may legitimately update an
             # ancestor ctime.  Refresh that admission point only after proving
             # every held/named namespace inode still matches.
-            parent_fds = (lock.root_fd,) + lock.namespace_fds[:-1]
-            lock = _LedgerLock(
-                root_fd=lock.root_fd,
-                namespace_fds=lock.namespace_fds,
-                parent_versions=lock.parent_versions,
-                parent_change_times=tuple(
-                    os.fstat(parent_fd).st_ctime_ns for parent_fd in parent_fds
-                ),
-                root_lock_fd=lock.root_lock_fd,
-                root_lock_identity=lock.root_lock_identity,
-                ledger_lock_fd=lock.ledger_lock_fd,
-                ledger_lock_identity=lock.ledger_lock_identity,
-            )
+            self._readmit_namespace(lock)
             descriptor = self._open_ledger_fd(lock, writable=True, create=False)
             if descriptor is None:
                 raise LedgerError("ledger does not contain a recoverable torn final append")

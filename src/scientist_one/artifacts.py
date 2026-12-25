@@ -24,6 +24,11 @@ from .errors import (
     PathSecurityError,
     ValidationError,
 )
+from .ledger import (
+    NamespaceAdmission,
+    admit_namespace,
+    namespace_may_have_been_replaced,
+)
 from .models import ArtifactRef, LOGICAL_TYPE_RE, utc_now, validate_sha256
 from .roles import Role
 from .security import (
@@ -244,7 +249,7 @@ class _RegistryMutationLock:
     root_fd: int
     namespace_fds: tuple[int, ...]
     parent_versions: tuple[tuple[int, int], ...]
-    parent_change_times: tuple[int, ...]
+    admission: NamespaceAdmission
     base_change_time: list[int]
     root_lock_fd: int
     root_lock_identity: tuple[int, int]
@@ -389,12 +394,9 @@ class ArtifactRegistry:
                 raise ArtifactError("registry namespace lock identity changed")
 
             parent_versions: list[tuple[int, int]] = []
-            parent_change_times: list[int] = []
             parent_fd = root_fd
             for component in self.base_path.parts:
-                parent_metadata = os.fstat(parent_fd)
-                parent_versions.append(self._directory_version(parent_metadata))
-                parent_change_times.append(parent_metadata.st_ctime_ns)
+                parent_versions.append(self._directory_version(os.fstat(parent_fd)))
                 child_fd = os.open(component, directory_flags, dir_fd=parent_fd)
                 child_metadata = os.fstat(child_fd)
                 named_child = os.stat(
@@ -459,11 +461,12 @@ class ArtifactRegistry:
                 directory_fds[key] = child_fd
                 directory_identities[key] = identity
                 directory_change_times[key] = child_metadata.st_ctime_ns
+            admission = admit_namespace(root_lock_fd, root_fd, namespace_fds)
             guard = _RegistryMutationLock(
                 root_fd=root_fd,
                 namespace_fds=tuple(namespace_fds),
                 parent_versions=tuple(parent_versions),
-                parent_change_times=tuple(parent_change_times),
+                admission=admission,
                 base_change_time=[os.fstat(namespace_fds[-1]).st_ctime_ns],
                 root_lock_fd=root_lock_fd,
                 root_lock_identity=root_lock_identity,
@@ -780,14 +783,15 @@ class ArtifactRegistry:
     def _verify_no_parent_namespace_aba(
         self, guard: _RegistryMutationLock
     ) -> None:
-        parent_fds = (guard.root_fd,) + guard.namespace_fds[:-1]
-        for parent_fd, admitted_ctime in zip(
-            parent_fds, guard.parent_change_times
+        if namespace_may_have_been_replaced(
+            guard.admission,
+            guard.root_lock_fd,
+            guard.root_fd,
+            guard.namespace_fds,
         ):
-            if os.fstat(parent_fd).st_ctime_ns != admitted_ctime:
-                raise ArtifactError(
-                    "artifact registry parent namespace changed during operation"
-                )
+            raise ArtifactError(
+                "artifact registry parent namespace changed during operation"
+            )
 
     def _unlock_mutation(self, guard: _RegistryMutationLock) -> None:
         error: BaseException | None = None

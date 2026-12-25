@@ -694,6 +694,81 @@ class LedgerTests(ProjectTempCase):
         self.assertEqual(self.ledger.path.read_bytes(), original_bytes)
         self.assertEqual(self.ledger.validate(raise_on_error=True).event_count, 1)
 
+    def test_unrelated_project_root_change_does_not_fail_a_durable_append(self) -> None:
+        for ledger_path in ("runs/run-1/events.jsonl", "state/events.jsonl"):
+            root = self.sandbox / Path(ledger_path).parts[0]
+            root.mkdir()
+            unrelated = root / "notes.txt"
+            self.ledger = EventLedger(root, ledger_path)
+            self._head_state = MacroState.CALIBRATE
+            real_append = self.ledger._append_locked
+
+            def append_with_unrelated_change(guard, build_event):
+                event = real_append(guard, build_event)
+                if unrelated.exists():
+                    unrelated.unlink()
+                else:
+                    unrelated.write_text("unrelated", encoding="utf-8")
+                return event
+
+            with self.subTest(ledger_path=ledger_path), mock.patch.object(
+                self.ledger, "_append_locked", side_effect=append_with_unrelated_change
+            ):
+                self.record("event-1")
+                self.assertTrue(unrelated.exists())
+                self.record("event-2")
+                self.assertFalse(unrelated.exists())
+                self.assertEqual(self.ledger.assert_valid().event_count, 2)
+
+    def test_unrelated_sibling_run_does_not_fail_a_first_append(self) -> None:
+        real_read = self.ledger._read_ledger_fd
+        sibling = self.root / "runs" / "run-2"
+
+        def read_with_sibling(descriptor):
+            sibling.mkdir(exist_ok=True)
+            return real_read(descriptor)
+
+        with mock.patch.object(
+            self.ledger, "_read_ledger_fd", side_effect=read_with_sibling
+        ):
+            self.record("event-1")
+        self.assertTrue(sibling.is_dir())
+        self.assertEqual(self.ledger.assert_valid().event_count, 1)
+
+    def test_every_replaced_and_restored_ledger_ancestor_is_rejected(self) -> None:
+        self.record("event-1")
+        lock = self.root / ".scientist-one-event-ledger.lock"
+        for name in (self.root, self.root / "runs", self.root / "runs/run-1", lock):
+            for masked in (False, True):
+                with self.subTest(name=name.name, masked=masked):
+                    held = name.with_name(name.name + "-held")
+                    decoy = name.with_name(name.name + f"-decoy-{masked}")
+                    guard = self.ledger._open_lock()
+                    os.rename(name, held)
+                    if name == lock:
+                        name.write_bytes(b"")
+                    else:
+                        name.mkdir()
+                    os.rename(name, decoy)
+                    os.rename(held, name)
+                    if masked:
+                        # An additional harmless-looking entry must not hide it.
+                        (name.parent / f"noise-{name.name}").write_text("noise")
+                        if name.is_dir():
+                            (name / "noise").write_text("noise")
+                    with self.assertRaisesRegex(LedgerError, "namespace changed"):
+                        self.ledger._unlock(guard)
+        self.assertEqual(self.ledger.assert_valid().event_count, 1)
+
+    def test_unsettled_change_time_keeps_the_strict_namespace_check(self) -> None:
+        self.record("event-1")
+        with mock.patch.object(ledger_module, "_CHANGE_TIME_STEP_NS", 10**18):
+            with mock.patch.object(ledger_module.time, "sleep"):
+                guard = self.ledger._open_lock()
+        (self.root / "notes.txt").write_text("unrelated", encoding="utf-8")
+        with self.assertRaisesRegex(LedgerError, "namespace changed"):
+            self.ledger._unlock(guard)
+
     def test_append_only_hash_chain_and_exact_schema_validate(self) -> None:
         first = self.record("event-1")
         second = self.record("event-2")
@@ -1314,6 +1389,50 @@ class ArtifactRegistryTests(ProjectTempCase):
         with self.assertRaises(ArtifactError):
             self.registry._unlock_mutation(guard)
         self.assertEqual(self.registry.verify_all(raise_on_error=True).count, 0)
+
+    def test_unrelated_project_root_change_does_not_fail_a_publication(self) -> None:
+        unrelated = self.root / "notes.txt"
+        real_put = self.registry._put_bytes_locked
+
+        def put_with_unrelated_change(*args, **kwargs):
+            record = real_put(*args, **kwargs)
+            if unrelated.exists():
+                unrelated.unlink()
+            else:
+                unrelated.write_text("unrelated", encoding="utf-8")
+            return record
+
+        with mock.patch.object(
+            self.registry, "_put_bytes_locked", side_effect=put_with_unrelated_change
+        ):
+            self.store(b"one")
+            self.assertTrue(unrelated.exists())
+            self.store(b"two")
+        self.assertFalse(unrelated.exists())
+        self.assertEqual(self.registry.verify_all(raise_on_error=True).count, 2)
+
+    def test_every_replaced_and_restored_registry_ancestor_is_rejected(self) -> None:
+        self.store()
+        lock = self.root / ".scientist-one-artifact-registry.lock"
+        for name in (
+            self.root,
+            self.root / "artifacts",
+            self.root / "artifacts/registry",
+            lock,
+        ):
+            with self.subTest(name=name.name):
+                held = name.with_name(name.name + "-held")
+                guard = self.registry._open_mutation_lock()
+                os.rename(name, held)
+                if name == lock:
+                    name.write_bytes(b"")
+                else:
+                    name.mkdir()
+                os.rename(name, name.with_name(name.name + "-decoy"))
+                os.rename(held, name)
+                with self.assertRaisesRegex(ArtifactError, "namespace changed"):
+                    self.registry._unlock_mutation(guard)
+        self.assertEqual(self.registry.verify_all(raise_on_error=True).count, 1)
 
     def test_registry_publication_rejects_replacement_before_any_child_write(self) -> None:
         moved = self.root / "artifacts" / "registry-authentic"
