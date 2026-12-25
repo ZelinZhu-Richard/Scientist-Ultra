@@ -37,13 +37,54 @@ SHELL_EXECUTABLES = frozenset(
 )
 SHELL_TOKENS = frozenset({";", "&&", "||", "|", "`", ">", ">>", "<", "<<", "$(", "${"})
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# Every repetition below is bounded or followed by a disjoint character class,
+# so one very long hostile line cannot cause superlinear backtracking.
+# A backslash run is accepted before a quote because captured JSON is often
+# itself stored inside a JSON string.
+_QUOTED_SECRET_KEY = (
+    r"[\"'](?:[A-Za-z0-9_.-]{0,64}"
+    r"(?:(?:api|access|secret|private|account|subscription)[_-]?key|access[_-]?key[_-]?id"
+    r"|(?:access|api|auth|bearer|bot|github|gitlab|hf|id|refresh|security|session)[_-]?token"
+    r"|client[_-]?secret|password|passwd|passphrase)"
+    r"|secret|token)\\{0,4}[\"']"
+)
 SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
-    "private_key": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
-    "github_token": re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),
+    "private_key": re.compile(
+        r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----"
+    ),
+    "github_token": re.compile(
+        r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}\b|github_pat_[A-Za-z0-9_]{30,})"
+    ),
     "aws_access_key": re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+    "aws_secret_key": re.compile(
+        r"(?i)aws[_-]?secret[_-]?(?:access[_-]?)?key\\{0,4}[\"']?\s{0,64}[:=]\s{0,64}"
+        r"\\{0,4}[\"']?[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])"
+    ),
+    "provider_api_key": re.compile(
+        r"\bsk-(?:(?:ant|proj|svcacct|admin|or)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{32,})"
+    ),
+    "huggingface_token": re.compile(r"\bhf_[A-Za-z0-9]{30,}"),
+    "google_api_key": re.compile(
+        r"\b(?:AIza[A-Za-z0-9_-]{35}|GOCSPX-[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_-]{20,})"
+    ),
+    "slack_token": re.compile(r"\b(?:xox[abeoprs]|xapp)-[A-Za-z0-9-]{10,}"),
+    "authorization_credential": re.compile(
+        r"(?i)\bauthorization\\{0,4}[\"']?\s{0,64}[:=]\s{0,64}\\{0,4}[\"']?"
+        r"(?:bearer|basic|token)\s{1,64}[A-Za-z0-9._~+/=-]{16,}"
+    ),
+    # AUDIT-001 binds a reviewed fixture to this exact label and match, so the
+    # quoted-key form is a separate rule rather than a change to this one.
     "secret_assignment": re.compile(
         r"(?i)(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password)"
         r"\s*[:=]\s*['\"]?([A-Za-z0-9_./+\-=]{16,})"
+    ),
+    # A quoted value matches like above, except for the literal alphabet
+    # placeholder used by rejection fixtures.  An unquoted value (YAML) must
+    # contain a digit; otherwise a mapping to a code expression would match.
+    "quoted_secret_assignment": re.compile(
+        r"(?i)" + _QUOTED_SECRET_KEY + r"\s{0,64}[:=]\s{0,64}"
+        r"(?:\\{0,4}[\"'](?!abcdefghijklmnop\\{0,4}[\"'])[A-Za-z0-9_./+=-]{16,}"
+        r"|(?=[A-Za-z_./+=-]{0,256}[0-9])[A-Za-z0-9_./+=-]{16,})"
     ),
 }
 
