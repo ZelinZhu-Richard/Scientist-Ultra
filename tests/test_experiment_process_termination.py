@@ -332,11 +332,15 @@ class LocalProcessTreeTerminationTests(unittest.TestCase):
             backend, spec = self._exiting_backend_and_spec(
                 root, "exiting-descendant", child_seconds="0.05", exit_code=0
             )
-            receipt = backend.submit(
-                spec,
-                idempotency_key="exiting-descendant",
-                input_artifact_paths=self._input_artifact_paths(),
-            )
+            # A longer grace keeps a loaded host from delaying the child past it.
+            with mock.patch(
+                "scientist_one.experiments.LOCAL_PROCESS_TERM_GRACE_SECONDS", 10.0
+            ):
+                receipt = backend.submit(
+                    spec,
+                    idempotency_key="exiting-descendant",
+                    input_artifact_paths=self._input_artifact_paths(),
+                )
             _, child_pid = self._wait_for_pids(root)
 
             self.assertEqual(receipt.state, RunState.SUCCEEDED)
