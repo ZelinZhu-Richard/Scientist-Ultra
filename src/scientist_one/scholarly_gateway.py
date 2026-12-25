@@ -712,6 +712,7 @@ class _ParsedNativeResponse:
     failure_reason: str | None
     license: str | None
     full_text_status: FullTextStatus
+    untitled_records: tuple[str, ...] = ()
 
 
 def _build_closed_route_registry() -> tuple[
@@ -1434,20 +1435,64 @@ def _openalex_abstract(value: object) -> str | None:
     return abstract
 
 
+def _openalex_title(
+    value: Mapping[str, object],
+    identifier: str,
+    untitled: list[str] | None,
+) -> str:
+    """Return the provider title, or mark one untitled record of a list page.
+
+    The marker keeps the work, its provider rank, and its citation edge while
+    stating plainly that the title is absent.  A singleton (``untitled`` is
+    ``None``) still requires a title.
+    """
+
+    candidates = (value.get("title"), value.get("display_name"))
+    blank = [
+        item is None or (isinstance(item, str) and not item.split())
+        for item in candidates
+    ]
+    if untitled is not None and all(blank):
+        untitled.append(identifier)
+        return f"[OpenAlex record {identifier} has no title]"
+    title = _content_text(
+        next(
+            (item for item, empty in zip(candidates, blank) if item and not empty),
+            None,
+        ),
+        "OpenAlex work title",
+    )
+    assert title is not None
+    return title
+
+
+def _untitled_records_value(identifiers: Sequence[str]) -> dict[str, object]:
+    """Describe marked list records; absent from captures without any."""
+
+    if not identifiers:
+        return {}
+    return {
+        "untitled_records": {
+            "reason": "OPENALEX_TITLE_MISSING",
+            "handling": "TITLE_REPLACED_BY_MARKER",
+            "count": len(identifiers),
+            "identifiers": list(identifiers),
+        }
+    }
+
+
 def _project_openalex_work(
     value: object,
     *,
     expected_identifier: str | None = None,
+    untitled: list[str] | None = None,
 ) -> dict[str, object]:
     if not isinstance(value, Mapping):
         raise ScholarlyGatewayError("OpenAlex work must be an object")
     identifier = _openalex_identifier(value.get("id"))
     if expected_identifier is not None and identifier != expected_identifier:
         raise ScholarlyGatewayError("OpenAlex singleton ID differs from its request")
-    title = _content_text(
-        value.get("title") or value.get("display_name"),
-        "OpenAlex work title",
-    )
+    title = _openalex_title(value, identifier, untitled)
     authorships = value.get("authorships")
     if authorships is None:
         authorships = []
@@ -1533,8 +1578,9 @@ def _project_openalex_response(
             require_scholarly_search_cursor(cursor)
         hits = []
         seen = set()
+        untitled: list[str] = []
         for item in results:
-            projected = _project_openalex_work(item)
+            projected = _project_openalex_work(item, untitled=untitled)
             identifier = projected["id"]
             if identifier in seen:
                 raise ScholarlyGatewayError("OpenAlex search contains duplicate work IDs")
@@ -1546,6 +1592,7 @@ def _project_openalex_response(
                      "reported_count": meta["count"], "reported_page_size": meta["per_page"]},
             status=RetrievalStatus.AVAILABLE, failure_code=None, failure_reason=None,
             license="CC0-1.0 OpenAlex metadata", full_text_status=FullTextStatus.METADATA_ONLY,
+            untitled_records=tuple(untitled),
         )
     if isinstance(request, ScholarlySearchRequest):
         meta, results = _openalex_list_envelope(
@@ -1556,8 +1603,9 @@ def _project_openalex_response(
             raise ScholarlyGatewayError("OpenAlex search pagination is malformed")
         hits: list[dict[str, object]] = []
         seen: set[str] = set()
+        untitled = []
         for item in results:
-            projected = _project_openalex_work(item)
+            projected = _project_openalex_work(item, untitled=untitled)
             identifier = projected["id"]
             assert isinstance(identifier, str)
             if identifier in seen:
@@ -1577,6 +1625,7 @@ def _project_openalex_response(
             failure_reason=None,
             license="CC0-1.0 OpenAlex metadata",
             full_text_status=FullTextStatus.METADATA_ONLY,
+            untitled_records=tuple(untitled),
         )
     if isinstance(request, ScholarlyRequest):
         projected = _project_openalex_work(
@@ -1606,7 +1655,8 @@ def _project_openalex_response(
             or _CURSOR_RE.fullmatch(next_cursor) is None
         ):
             raise ScholarlyGatewayError("OpenAlex next cursor is malformed")
-        works = [_project_openalex_work(item) for item in results]
+        untitled = []
+        works = [_project_openalex_work(item, untitled=untitled) for item in results]
         identifiers = [item["id"] for item in works]
         if len(set(identifiers)) != len(identifiers):
             raise ScholarlyGatewayError("OpenAlex citation page has duplicate work IDs")
@@ -1617,6 +1667,7 @@ def _project_openalex_response(
             failure_reason=None,
             license="CC0-1.0 OpenAlex metadata",
             full_text_status=FullTextStatus.METADATA_ONLY,
+            untitled_records=tuple(untitled),
         )
     raise ScholarlyGatewayError("OpenAlex response request type is unsupported")
 
@@ -2683,6 +2734,7 @@ class SourceOwnedScholarlyGateway:
             "external_validation": result.external_validation,
             "transport_authority": result.transport_authority,
             "scientific_evidence": False,
+            **_untitled_records_value(parsed.untitled_records),
         }
         extra_parents = ()
         if binding.descriptor.adapter_id in {PMC_CONTENT_ADAPTER_ID, PMC_WIRE_ADAPTER_ID}:
@@ -3676,6 +3728,8 @@ def _require_scholarly_native_capture(
         response_fields.add("decoding_artifact_sha256")
         if source is not ScholarlySource.PMC or type(decoding_hash) is not str or _SHA256_RE.fullmatch(decoding_hash) is None:
             raise ScholarlyGatewayError("PMC v3 descriptor identity is malformed")
+    if source is ScholarlySource.OPENALEX and "untitled_records" in response:
+        response_fields.add("untitled_records")
     route_hash = response.get("route_authority_artifact_sha256")
     receipt_hash = response.get("response_receipt_artifact_hash")
     if (
@@ -3999,6 +4053,8 @@ def _require_scholarly_native_capture(
         != response.get("payload")
         or parsed.license != response.get("license")
         or parsed.full_text_status.value != response.get("full_text_status")
+        or _untitled_records_value(parsed.untitled_records)
+        != {key: response[key] for key in ("untitled_records",) if key in response}
     ):
         raise ScholarlyGatewayError(
             "scholarly native normalized response differs from parser replay"
