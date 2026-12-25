@@ -30,6 +30,15 @@ sys._scientist_one_test_runner = True  # type: ignore[attr-defined]
 
 from scientist_one.cli import _dispatch, build_parser, main
 from scientist_one.artifacts import ArtifactRegistry, artifact_record_hash
+from scientist_one.errors import (
+    ArtifactCollisionError,
+    ArtifactCorruptionError,
+    ArtifactError,
+    FrozenArtifactError,
+    IntegrityError,
+    LedgerCorruptionError,
+    LedgerError,
+)
 from scientist_one.evaluators import Decision, Evaluation, EvaluatorClass
 from scientist_one.holdout import SimulatedHoldoutCustody
 from scientist_one.orchestrator import OrchestrationError, ScientistOneOrchestrator
@@ -632,6 +641,52 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(inventory["kind"], "FROZEN_SOURCE_INVENTORY")
         self.assertIsNotNone(captured)
         self.assertEqual(captured[0], PROJECT_ROOT)
+
+
+class CommandErrorContractTests(unittest.TestCase):
+    """Typed failures are JSON with exit 2; programming errors stay visible."""
+
+    @staticmethod
+    def _run(error: Exception) -> tuple[int, dict[str, object]]:
+        output = io.StringIO()
+        with mock.patch.object(
+            sys, "_scientist_one_isolated_launcher", True, create=True
+        ), mock.patch(
+            "scientist_one.orchestrator.ScientistOneOrchestrator"
+        ), mock.patch(
+            "scientist_one.cli._dispatch", side_effect=error
+        ), contextlib.redirect_stdout(output):
+            status = main(["status", "run-synthetic"])
+        return status, json.loads(output.getvalue())
+
+    def test_integrity_errors_are_json_with_exit_two(self) -> None:
+        for error_type in (
+            IntegrityError,
+            LedgerError,
+            LedgerCorruptionError,
+            ArtifactError,
+            ArtifactCorruptionError,
+            ArtifactCollisionError,
+            FrozenArtifactError,
+        ):
+            with self.subTest(error_type=error_type.__name__):
+                status, payload = self._run(error_type("synthetic failure"))
+                self.assertEqual(status, 2)
+                self.assertEqual(
+                    payload,
+                    {
+                        "status": "ERROR",
+                        "error_type": error_type.__name__,
+                        "message": "synthetic failure",
+                    },
+                )
+
+    def test_programming_errors_are_not_reported_as_refusals(self) -> None:
+        for error_type in (TypeError, KeyError, AttributeError, AssertionError):
+            with self.subTest(error_type=error_type.__name__), self.assertRaises(
+                error_type
+            ):
+                self._run(error_type("synthetic defect"))
 
 
 class PackagingResourceAuthorityProjectionTests(unittest.TestCase):
