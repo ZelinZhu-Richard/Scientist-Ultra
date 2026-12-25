@@ -45,7 +45,7 @@ from .external import (
     EGRESS_REQUEST_SCHEMA,
     EGRESS_RESPONSE_RECEIPT_SCHEMA,
 )
-from .experiments import FrozenRunSpec
+from .experiments import FrozenRunSpec, LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES
 from .evaluators import (
     AuditSummary,
     Decision,
@@ -4753,7 +4753,7 @@ class ScientistOneOrchestrator:
         expected_plan = plan_adaptive_execution(
             expected_spec.compute_profile,
             expected_spec.resource_estimate,
-            observed_available_memory_bytes=2 * 1024**3,
+            observed_available_memory_bytes=LOCAL_MAC_ASSUMED_AVAILABLE_MEMORY_BYTES,
             pending_tasks=len(expected_spec.seeds),
             bytes_per_sample=expected_spec.bytes_per_sample,
             worker_overhead_bytes=expected_spec.worker_overhead_bytes,

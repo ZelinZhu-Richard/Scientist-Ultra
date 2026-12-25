@@ -33,6 +33,11 @@ from scientist_one.writing import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def setUpModule() -> None:
+    # Git-ignored, so a fresh clone does not have it.
+    (ROOT / ".scientist-one-build" / "tmp").mkdir(parents=True, exist_ok=True)
+
+
 class GovernanceTests(unittest.TestCase):
     def test_role_bundle_is_frozen_and_hash_validated(self) -> None:
         original = {"seed": 7, "nested": [1, 2]}
